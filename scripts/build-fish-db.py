@@ -77,7 +77,7 @@ def pick_best_image(items):
             continue
         if src.startswith("//"):
             src = "https:" + src
-        src = re.sub(r"/\d+px-", "/480px-", src)
+        src = re.sub(r"/\d+px-", "/500px-", src)
         return src
     return None
 
@@ -92,7 +92,7 @@ def fetch_wiki_thumb(genus, species, common_name):
         encoded = urllib.parse.quote(t, safe="")
         data = fetch_json(WIKI_API + encoded)
         if data and data.get("thumbnail", {}).get("source"):
-            thumb = re.sub(r"/\d+px-", "/480px-", data["thumbnail"]["source"])
+            thumb = re.sub(r"/\d+px-", "/500px-", data["thumbnail"]["source"])
             if is_likely_map(thumb):
                 # Thumbnail is a map — try media-list for a real photo
                 media = fetch_json(WIKI_MEDIA_API + encoded)

@@ -93,9 +93,9 @@ function pickBestImage(items) {
     if (title.endsWith(".svg")) continue;
     var src = item.srcset[0].src;
     if (isLikelyMap(src)) continue;
-    /* Ensure https and resize to 480px */
+    /* Ensure https and resize to 500px (a Wikimedia standard thumbnail step) */
     if (src.indexOf("//") === 0) src = "https:" + src;
-    return src.replace(/\/\d+px-/, "/480px-");
+    return src.replace(/\/\d+px-/, "/500px-");
   }
   return null;
 }
@@ -107,7 +107,7 @@ async function fetchWikiThumb(genus, species, commonName) {
   for (var t of titles) {
     var data = await get(WIKI_API + encodeURIComponent(t));
     if (data && data.thumbnail && data.thumbnail.source) {
-      var thumb = data.thumbnail.source.replace(/\/\d+px-/, "/480px-");
+      var thumb = data.thumbnail.source.replace(/\/\d+px-/, "/500px-");
       if (isLikelyMap(thumb)) {
         /* Thumbnail is a range map — try media-list for a better image */
         var media = await get(WIKI_MEDIA_API + encodeURIComponent(t));

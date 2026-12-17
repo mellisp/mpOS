@@ -103,20 +103,28 @@ function populateFish() {
 
   const showFishImage = (src) => {
     fishPhoto.alt = `${f[0]} (${sciName})`;
-    /* Route through wsrv.nl image proxy to bypass iOS ITP blocking
-       of upload.wikimedia.org (Wikimedia sets SameSite=None cookies
-       that cause WebKit to reject the entire resource load). */
-    const proxied = src.indexOf('upload.wikimedia.org') !== -1
+    /* Load directly first; on failure retry once through the wsrv.nl
+       image proxy. The proxy works around iOS ITP blocking of
+       upload.wikimedia.org (Wikimedia sets SameSite=None cookies that
+       cause WebKit to reject the resource load), but Wikimedia
+       rate-limits the proxy (429), so it can't be the primary route. */
+    const proxied = src.includes('upload.wikimedia.org')
       ? `https://wsrv.nl/?url=${encodeURIComponent(src)}`
-      : src;
+      : null;
+    let triedProxy = false;
     fishPhoto.onload = () => {
       fishPhoto.style.display = 'block';
       photoPlaceholder.style.display = 'none';
     };
     fishPhoto.onerror = () => {
+      if (proxied && !triedProxy) {
+        triedProxy = true;
+        fishPhoto.src = proxied;
+        return;
+      }
       photoPlaceholder.textContent = t('fish.photoUnavailable');
     };
-    fishPhoto.src = proxied;
+    fishPhoto.src = src;
   };
 
   /* f[8] is guaranteed non-empty by FISH_WITH_PHOTOS filter in fish-data.js */
@@ -132,7 +140,7 @@ function populateFish() {
 
 async function openFishOfDay() {
   openWindow('fishofday');
-  await loadDataScript('js/fish-data.js?v=2');
+  await loadDataScript('js/fish-data.js?v=3');
   if (checkFishDay()) fishPopulated = false;
   populateFish();
 }
