@@ -11,7 +11,7 @@
   <style>
     body {
       overflow: hidden; width: 100vw; height: 100vh;
-      background: #08090e;
+      background: #100c14;
       cursor: default;
     }
 
@@ -88,7 +88,7 @@
       border: 2px solid;
       border-color: var(--white) var(--dk-shadow) var(--dk-shadow) var(--white);
       box-shadow: inset 1px 1px 0 var(--silver), inset -1px -1px 0 var(--shadow);
-      width: 280px;
+      width: 300px;
       max-width: 90vw;
       text-align: center;
     }
@@ -96,7 +96,11 @@
     .gameover-dialog .window-body { padding: 20px; line-height: 1.6; }
     .gameover-dialog .final-score { font-size: 28px; font-weight: bold; margin: 8px 0; }
     .gameover-dialog .final-label { font-size: 13px; color: var(--dk-shadow); }
-    .gameover-dialog .final-stats { font-size: 12px; color: var(--dk-shadow); margin-top: 4px; }
+    .gameover-dialog .final-stats { font-size: 12px; color: var(--dk-shadow); margin-top: 4px; text-align: left; }
+    .gameover-dialog .final-stats div { margin: 2px 0; }
+    .gameover-dialog .new-high { color: #b8a878; font-weight: bold; font-size: 14px; margin-top: 6px; }
+
+    .high-score-display { font-size: 11px; color: var(--dk-shadow); margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -119,6 +123,7 @@
       <div class="window-body">
         <div class="final-label" id="gameoverLabel">Final Score</div>
         <div class="final-score" id="finalScore">0</div>
+        <div id="newHighBanner"></div>
         <div class="final-stats" id="finalStats"></div>
         <div class="button-row" style="margin-top:12px;justify-content:center;">
           <button class="btn" id="playAgainBtn">Play Again</button>
@@ -128,6 +133,12 @@
   </div>
 
   <script>
+    /* ══════════════════════════════════════════════════════
+       Brick Breaker — "Paint & Pop"
+       One rule: the ball takes the color of the brick it breaks.
+       Hit a brick of the ball's color and its whole group pops.
+       ══════════════════════════════════════════════════════ */
+
     /* ── Canvas setup ── */
     var canvas = document.getElementById("gameCanvas");
     var ctx = canvas.getContext("2d");
@@ -147,21 +158,22 @@
     var gameoverLabel = document.getElementById("gameoverLabel");
     var finalScoreEl = document.getElementById("finalScore");
     var finalStatsEl = document.getElementById("finalStats");
+    var newHighBanner = document.getElementById("newHighBanner");
 
     /* ── Virtual coordinate system ── */
     var VW = 480;
     var VH = 640;
-
     function scaleX() { return canvas.width / VW; }
     function scaleY() { return canvas.height / VH; }
+    function scaleMin() { return Math.min(scaleX(), scaleY()); }
 
-    /* ── Daily seed (same layout for everyone each day) ── */
+    /* ── Daily seed (same boards for everyone each day) ── */
     function todayKey() {
       var d = new Date();
       return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
     }
 
-    /* ── FNV-1a hash ── */
+    /* FNV-1a hash */
     function fnv(str) {
       var h = 0x811c9dc5;
       for (var i = 0; i < str.length; i++) {
@@ -171,7 +183,7 @@
       return h >>> 0;
     }
 
-    /* ── Mulberry32 PRNG ── */
+    /* Mulberry32 PRNG */
     function mulberry32(seed) {
       var t = seed >>> 0;
       return function () {
@@ -183,913 +195,1179 @@
       };
     }
 
-    /* ── Constants ── */
+    /* ══════════════════════════════════════════════════════
+       Sound (Web Audio synth)
+       ══════════════════════════════════════════════════════ */
+    var audioCtx = null;
+    var sfxMuted = localStorage.getItem("bbMuted") === "1";
+
+    function ensureAudio() {
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+      } catch (e) { audioCtx = null; }
+    }
+
+    /* One enveloped oscillator note: start offset (s), duration (s) */
+    function tone(type, f0, f1, gain, start, dur) {
+      if (sfxMuted || !audioCtx) return;
+      try {
+        var ac = audioCtx;
+        var t = ac.currentTime + (start || 0);
+        var o = ac.createOscillator();
+        var g = ac.createGain();
+        o.type = type;
+        o.frequency.setValueAtTime(f0, t);
+        if (f1 !== f0) o.frequency.linearRampToValueAtTime(f1, t + dur);
+        g.gain.setValueAtTime(gain, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(g); g.connect(ac.destination);
+        o.start(t); o.stop(t + dur);
+      } catch (e) {}
+    }
+
+    /* Major pentatonic steps (semitones) — any run of notes sounds musical */
+    var PENTA = [0, 2, 4, 7, 9];
+    function pentaFreq(step) {
+      var octave = Math.floor(step / PENTA.length);
+      var semis = PENTA[step % PENTA.length] + 12 * octave;
+      return 392 * Math.pow(2, semis / 12); // G4 base
+    }
+
+    var SFX = {
+      paddleHit:    function () { tone("triangle", 300, 500, 0.15, 0, 0.06); },
+      wallBounce:   function () { tone("sine", 220, 220, 0.04, 0, 0.03); },
+      ballLaunch:   function () { tone("triangle", 250, 400, 0.08, 0, 0.05); },
+      paint:        function () { tone("sine", 520, 380, 0.09, 0, 0.08); },
+      toughHit:     function () { tone("square", 180, 160, 0.05, 0, 0.06); },
+      stoneHit:     function () { tone("triangle", 110, 90, 0.12, 0, 0.09); },
+      popNote:      function (step, delay) {
+        var f = pentaFreq(Math.min(step, 14));
+        tone("sine", f, f, 0.09, delay, 0.12);
+        tone("triangle", f * 2, f * 2, 0.025, delay, 0.08);
+      },
+      perfect:      function () { tone("sine", 1047, 1047, 0.09, 0, 0.08); tone("sine", 1568, 1568, 0.07, 0.05, 0.12); },
+      lockSpent:    function () { tone("sine", 784, 523, 0.07, 0, 0.1); },
+      powerupCatch: function () { tone("sine", 500, 500, 0.12, 0, 0.06); tone("sine", 700, 700, 0.12, 0.06, 0.08); },
+      powerupExpiry:function () { tone("triangle", 400, 200, 0.08, 0, 0.1); },
+      rowWarn:      function () { tone("sine", 90, 70, 0.1, 0, 0.35); },
+      rowDrop:      function () { tone("triangle", 140, 90, 0.1, 0, 0.12); },
+      lifeLost:     function () { tone("sine", 400, 150, 0.15, 0, 0.3); },
+      waveComplete: function () { [0, 2, 4, 7].forEach(function (s, i) { tone("sine", pentaFreq(s + 5), pentaFreq(s + 5), 0.11, i * 0.09, 0.15); }); },
+      gameOver:     function () { [400, 300, 200].forEach(function (f, i) { tone("sine", f, f, 0.12, i * 0.15, 0.2); }); },
+      newHighScore: function () { [523, 659, 784, 1047].forEach(function (f, i) { tone("sine", f, f, 0.13, i * 0.12, 0.2); }); }
+    };
+
+    /* ══════════════════════════════════════════════════════
+       Constants
+       ══════════════════════════════════════════════════════ */
     var COLS = 10;
-    var ROWS = 8;
-    var BRICK_W = 44;
+    var BRICK_W = 42;
     var BRICK_H = 18;
-    var BRICK_GAP_X = 4;
-    var BRICK_GAP_Y = 3;
-    var GRID_X = 2;
+    var BRICK_GAP_X = 6;
+    var BRICK_GAP_Y = 5;
+    var ROW_H = BRICK_H + BRICK_GAP_Y;
+    var GRID_X = 3;
     var GRID_Y = 40;
+    var BRICK_SLIDE_SPEED = 120;
 
     var PADDLE_W = 80;
     var PADDLE_H = 12;
     var PADDLE_Y = 600;
     var PADDLE_SPEED = 500;
-    var PADDLE_W_MAX = 120;
-    var PADDLE_W_GROW = 24;
+    var PADDLE_W_WIDE = 120;
 
     var BALL_R = 6;
-    var BALL_INIT_SPEED = 300;
-    var BALL_MAX_SPEED = 480;
     var BALL_SPEED_INC = 1.5;
     var MIN_BOUNCE_ANGLE = 20 * Math.PI / 180;
 
     var MAX_LIVES = 3;
+    var DANGER_LINE_Y = 560;
+
+    var PERFECT_WINDOW_MS = 80;   // |press − paddle contact| must be within this
+    var PRESS_COOLDOWN_MS = 400;  // a missed press locks out presses this long (no mashing)
+    var STREAK_MAX_MULT = 5;
+    var SINGLE_BREAK_POINTS = 5;
+    var HITSTOP_MIN_GROUP = 5;
+    var POP_RING_DELAY = 0.03;    // seconds between rings of a spreading pop
+    var ROW_WARN_TIME = 1.0;      // telegraph before a new row drops in
 
     var POWERUP_W = 24;
     var POWERUP_H = 14;
     var POWERUP_FALL_SPEED = 150;
-    var POWERUP_SPAWN_CHANCE = 0.12;
-    var POWERUP_TIMER_DURATION = 8;
+    var WIDEN_DURATION = 8;
 
-    var DANGER_LINE_Y = 560;
-
-    /* ── 4-Color Palette (Cyan / Amber / Rose / Lime) ── */
+    /* Palette: five muted natural tones + stone */
     var COLORS = {
-      cyan:   { highlight: "#85ccff", base: "#279ced", shadow: "#0f68a2" },
-      amber:  { highlight: "#eabc6e", base: "#c68800", shadow: "#865900" },
-      rose:   { highlight: "#ffa6ba", base: "#e16788", shadow: "#99415a" },
-      lime:   { highlight: "#c8e688", base: "#7bb33a", shadow: "#4d7a1a" },
-      violet: { highlight: "#c9a0dc", base: "#8e44ad", shadow: "#5b2c6f" }
+      teal:  { highlight: "#5cb8a8", base: "#2e8e7e", shadow: "#1a6458" },
+      sage:  { highlight: "#88b468", base: "#5e8a3e", shadow: "#3e6428" },
+      amber: { highlight: "#e8b44c", base: "#c8882a", shadow: "#8e5e18" },
+      plum:  { highlight: "#c86888", base: "#a84468", shadow: "#782a48" },
+      red:   { highlight: "#d4604a", base: "#b33a28", shadow: "#7a2218" },
+      stone: { highlight: "#9a958e", base: "#625d58", shadow: "#3e3a37" }
     };
-    var COLOR_KEYS = ["cyan", "amber", "rose", "lime", "violet"];
+    var COLOR_KEYS = ["teal", "sage", "amber", "plum", "red"];
+    var NEUTRAL_BALL = "#d8d4cc";
 
-    /* Power-ups: 4 clean, understandable effects */
     var POWERUP_TYPES = [
-      { type: "widen",     letter: "W", color: "#279ced", weight: 25 },
-      { type: "multiball", letter: "M", color: "#7bb33a", weight: 25 },
-      { type: "burner",    letter: "B", color: "#c68800", weight: 25 },
-      { type: "freeze",    letter: "F", color: "#e16788", weight: 25 }
+      { type: "widen",     letter: "W", color: "#5e8a3e", weight: 40 },
+      { type: "multiball", letter: "M", color: "#2e8e7e", weight: 30 },
+      { type: "prism",     letter: "P", color: "#a84468", weight: 30 }
     ];
 
-    var POWERUP_TOTAL_WEIGHT = 0;
-    for (var pw = 0; pw < POWERUP_TYPES.length; pw++) {
-      POWERUP_TOTAL_WEIGHT += POWERUP_TYPES[pw].weight;
+    /* ══════════════════════════════════════════════════════
+       Waves 1–4: hand-built (introduce → develop → twist → conclude)
+       Legend: T teal  S sage  A amber  P plum  R red  (lowercase = tough, 2 hits)
+               # stone (3 hits, never paints the ball, not needed to clear)
+       ══════════════════════════════════════════════════════ */
+    var LETTER_COLOR = { t: "teal", s: "sage", a: "amber", p: "plum", r: "red" };
+
+    var HANDMADE_WAVES = [
+      { name: "Paint & Pop", rows: [
+        "..........",
+        ".TTT..SSS.",
+        ".TTT..SSS.",
+        "..........",
+        "...AAAA...",
+        "...AAAA...",
+        "..........",
+        ".T..A...S."
+      ]},
+      { name: "Guarded", rows: [
+        "TTTTTTTTTT",
+        "TTTTTTTTTT",
+        "rrrr..rrrr",
+        "..........",
+        "AAA....SSS",
+        "AAA....SSS",
+        "sss....aaa",
+        "..A....S.."
+      ]},
+      { name: "Stone Garden", rows: [
+        "PPPP##SSSS",
+        "PPPP##SSSS",
+        "....##....",
+        "#.######.#",
+        "..........",
+        "TTT.RR.AAA",
+        "TTT.RR.AAA",
+        ".P..S...S."
+      ]},
+      { name: "Rising Tide", rows: [
+        "TTSSAAPPRR",
+        "TTSSAAPPRR",
+        "..........",
+        "pp##..##tt",
+        "PP......TT",
+        "PP.RRRR.TT",
+        "....rr....",
+        "SS......AA"
+      ]}
+    ];
+
+    /* Pacing per wave. Rising rows start at wave 4. */
+    function waveParams(w) {
+      var p = {
+        name: w <= HANDMADE_WAVES.length ? HANDMADE_WAVES[w - 1].name : "Endless",
+        ballMin: Math.min(440, 290 + w * 12),
+        ballMax: Math.min(520, 340 + w * 18),
+        rising: w >= 4,
+        riseFirst: Math.max(8, 24 - (w - 4) * 2),
+        riseEvery: Math.max(7, 18 - (w - 4) * 1.5),
+        fill: Math.min(0.85, 0.6 + Math.max(0, w - 5) * 0.03),
+        tough: Math.min(0.3, 0.08 + Math.max(0, w - 5) * 0.03),
+        stone: w >= 6 ? Math.min(0.08, 0.03 + (w - 6) * 0.01) : 0,
+        forgiving: w === 1
+      };
+      return p;
     }
 
-    /* ── Game state ── */
+    /* ══════════════════════════════════════════════════════
+       Game state
+       ══════════════════════════════════════════════════════ */
     var bricks = [];
+    var cells = {};            // "row,col" → alive brick (rebuilt on board change)
     var paddleX = VW / 2;
     var paddleW = PADDLE_W;
     var balls = [];
+    var powerups = [];
     var score = 0;
+    var displayScore = 0;
     var lives = MAX_LIVES;
     var gameStarted = false;
     var gameOver = false;
-    var powerups = [];
-
-    var widenTimer = 0;
-    var burnerTimer = 0;
-    var freezeTimer = 0;
-
+    var paused = false;
     var usePointer = true;
     var keys = {};
 
-    /* Rising tide state */
-    var riseTimer = 0;
-    var riseInterval = 16;
+    var currentWave = 1;
+    var waveTransition = 0;
+    var waveTransitionText = "";
+    var waveTransitionSub = "";
+    var waveBonus = 0;
+    var waveElapsed = 0;
     var elapsedTime = 0;
-    var totalRowsSpawned = 0;
-    var riseStartDelay = 15;
-    var BRICK_SLIDE_SPEED = 120;
-    var BRICK_GRAVITY_SPEED = 200;
+    var riseTimer = 0;
+    var riseWarn = 0;          // > 0 while the next row is being telegraphed
+    var nextRow = null;        // the telegraphed row (array of brick specs)
 
-    /* Chain state */
-    var chainCounter = 0;
-    var longestChain = 0;
-    var chainTimer = 0;
-    var CHAIN_TIMEOUT = 3.5;
+    var streak = 0;            // consecutive pops without a mismatched hit
+    var bestStreak = 0;
+    var biggestPop = 0;
+    var bricksDestroyed = 0;
 
-    /* Rising projectile bricks */
-    var risingBricks = [];
-    var risingBrickTimer = 0;
-    var RISING_BRICK_SPEED = 180;
-    var RISING_BRICK_INTERVAL_MIN = 5;
-    var RISING_BRICK_INTERVAL_MAX = 14;
+    var widenTimer = 0;
+    var pendingMultiball = 0;  // caught while the ball was on the paddle
+    var lastPressTime = -1e9;
+    var pressLockoutUntil = 0;
 
-    /* ── Juice: screen shake ── */
+    var hitstop = 0;
     var screenShake = 0;
     var shakeIntensity = 0;
+    var deathTimer = 0;
 
+    var rowRng = mulberry32(1);  // board + rising rows (daily seed)
+    var dropRng = mulberry32(2); // power-up drops + launch angle (daily seed)
+
+    var particles = [];
+    var ripples = [];
+    var scorePopups = [];
+    var paddleFlashTimer = 0;
+
+    /* ── Ambient motes ── */
+    var ambientMotes = [];
+    for (var amI = 0; amI < 20; amI++) {
+      ambientMotes.push({
+        x: Math.random() * VW, y: Math.random() * VH,
+        vy: -(5 + Math.random() * 10), size: 1 + Math.random() * 1.5,
+        opacity: 0.04 + Math.random() * 0.06,
+        wobblePhase: Math.random() * Math.PI * 2,
+        wobbleSpeed: 1 + Math.random() * 2, wobbleAmp: 8 + Math.random() * 12
+      });
+    }
+
+    /* ══════════════════════════════════════════════════════
+       Board helpers
+       ══════════════════════════════════════════════════════ */
+    function rowY(row) { return GRID_Y + row * ROW_H; }
+    function colX(col) { return GRID_X + col * (BRICK_W + BRICK_GAP_X); }
+
+    function makeBrick(row, col, colorKey, tough) {
+      var stone = colorKey === "stone";
+      var hits = stone ? 3 : (tough ? 2 : 1);
+      return {
+        row: row, col: col,
+        x: colX(col), y: rowY(row), w: BRICK_W, h: BRICK_H,
+        colorKey: colorKey, stone: stone,
+        hits: hits, maxHits: hits,
+        alive: true, flash: 0, dissolve: 0, popAt: -1
+      };
+    }
+
+    function rebuildCells() {
+      cells = {};
+      for (var i = 0; i < bricks.length; i++) {
+        var b = bricks[i];
+        if (b.alive) cells[b.row + "," + b.col] = b;
+      }
+    }
+
+    function findBrickAt(row, col) { return cells[row + "," + col] || null; }
+
+    function countRemaining() {
+      var n = 0;
+      for (var i = 0; i < bricks.length; i++) {
+        if (bricks[i].alive && !bricks[i].stone) n++;
+      }
+      return n;
+    }
+
+    function popsPending() {
+      for (var i = 0; i < bricks.length; i++) if (bricks[i].popAt >= 0) return true;
+      return false;
+    }
+
+    /* Connected same-color group (stone never groups) */
+    function findGroup(start) {
+      if (start.stone) return [start];
+      var group = [];
+      var seen = {};
+      var queue = [start];
+      seen[start.row + "," + start.col] = true;
+      while (queue.length) {
+        var b = queue.shift();
+        group.push(b);
+        var nb = [[b.row - 1, b.col], [b.row + 1, b.col], [b.row, b.col - 1], [b.row, b.col + 1]];
+        for (var n = 0; n < nb.length; n++) {
+          var key = nb[n][0] + "," + nb[n][1];
+          if (seen[key]) continue;
+          seen[key] = true;
+          var o = cells[key];
+          if (o && o.alive && !o.stone && o.colorKey === start.colorKey) queue.push(o);
+        }
+      }
+      return group;
+    }
+
+    /* ── Board generation ── */
+    function loadHandmade(w) {
+      var rows = HANDMADE_WAVES[w - 1].rows;
+      bricks = [];
+      for (var r = 0; r < rows.length; r++) {
+        for (var c = 0; c < COLS; c++) {
+          var ch = rows[r].charAt(c);
+          if (ch === "." || ch === "") continue;
+          if (ch === "#") { bricks.push(makeBrick(r, c, "stone", false)); continue; }
+          var lower = ch.toLowerCase();
+          var colorKey = LETTER_COLOR[lower];
+          if (!colorKey) continue;
+          bricks.push(makeBrick(r, c, colorKey, ch === lower));
+        }
+      }
+    }
+
+    function generateEndless(w) {
+      var p = waveParams(w);
+      bricks = [];
+      var zones = [];
+      var shuffled = COLOR_KEYS.slice();
+      for (var si = shuffled.length - 1; si > 0; si--) {
+        var sj = Math.floor(rowRng() * (si + 1));
+        var tmp = shuffled[si]; shuffled[si] = shuffled[sj]; shuffled[sj] = tmp;
+      }
+      var zoneCount = 3 + (rowRng() < 0.5 ? 1 : 0);
+      for (var z = 0; z < zoneCount; z++) {
+        zones.push({ color: shuffled[z % shuffled.length], c: Math.floor(rowRng() * COLS), r: Math.floor(rowRng() * 8) });
+      }
+      for (var r = 0; r < 8; r++) {
+        for (var c = 0; c < COLS; c++) {
+          if (rowRng() > p.fill) continue;
+          if (rowRng() < p.stone) { bricks.push(makeBrick(r, c, "stone", false)); continue; }
+          var best = zones[0], bestD = 999;
+          for (var zi = 0; zi < zones.length; zi++) {
+            var d = Math.abs(c - zones[zi].c) + Math.abs(r - zones[zi].r);
+            if (d < bestD) { bestD = d; best = zones[zi]; }
+          }
+          var colorKey = rowRng() < 0.75 ? best.color : COLOR_KEYS[Math.floor(rowRng() * COLOR_KEYS.length)];
+          bricks.push(makeBrick(r, c, colorKey, rowRng() < p.tough));
+        }
+      }
+      if (countRemaining() < 20) {
+        bricks = [];
+        for (var r2 = 0; r2 < 6; r2++) {
+          for (var c2 = 0; c2 < COLS; c2++) {
+            bricks.push(makeBrick(r2, c2, COLOR_KEYS[Math.floor(rowRng() * COLOR_KEYS.length)], false));
+          }
+        }
+      }
+    }
+
+    function buildWave(w) {
+      var seed = fnv(todayKey() + "-wave" + w);
+      rowRng = mulberry32(seed);
+      dropRng = mulberry32(seed ^ 0x9e3779b9);
+      if (w <= HANDMADE_WAVES.length) loadHandmade(w);
+      else generateEndless(w);
+      rebuildCells();
+    }
+
+    /* Rising row: runs of 1–3 same color so new rows can join groups */
+    function planRisingRow() {
+      var p = waveParams(currentWave);
+      var row = [];
+      var c = 0;
+      while (c < COLS) {
+        var run = 1 + Math.floor(rowRng() * 3);
+        var colorKey = COLOR_KEYS[Math.floor(rowRng() * COLOR_KEYS.length)];
+        var skip = rowRng() > 0.75;
+        for (var k = 0; k < run && c < COLS; k++, c++) {
+          if (skip) continue;
+          if (rowRng() < p.stone) row.push({ col: c, colorKey: "stone", tough: false });
+          else row.push({ col: c, colorKey: colorKey, tough: rowRng() < p.tough * 0.5 });
+        }
+      }
+      return row;
+    }
+
+    function dropRisingRow(row) {
+      for (var i = 0; i < bricks.length; i++) {
+        if (bricks[i].alive) bricks[i].row++;
+      }
+      for (var j = 0; j < row.length; j++) {
+        var nb = makeBrick(0, row[j].col, row[j].colorKey, row[j].tough);
+        nb.y = rowY(0) - ROW_H; // slides in from above
+        bricks.push(nb);
+      }
+      rebuildCells();
+      SFX.rowDrop();
+    }
+
+    /* ══════════════════════════════════════════════════════
+       Core rule: paint & pop
+       ══════════════════════════════════════════════════════ */
+    function streakMult() { return Math.min(STREAK_MAX_MULT, 1 + streak); }
+
+    function popScore(n, mult) { return n * n * mult; }
+
+    /* Pop the whole group containing `brick`. The pop spreads ring by ring from the impact. */
+    function popGroup(brick) {
+      var group = findGroup(brick);
+      var n = group.length;
+      var mult = streakMult();
+      var pts = popScore(n, mult);
+      score += pts;
+      bricksDestroyed += n;
+      streak++;
+      if (streak > bestStreak) bestStreak = streak;
+      if (n > biggestPop) biggestPop = n;
+
+      // Ring distance from the impact brick (BFS order inside the group)
+      var dist = {};
+      dist[brick.row + "," + brick.col] = 0;
+      var queue = [brick];
+      var inGroup = {};
+      for (var g = 0; g < group.length; g++) inGroup[group[g].row + "," + group[g].col] = group[g];
+      var order = [];
+      while (queue.length) {
+        var b = queue.shift();
+        order.push(b);
+        var d = dist[b.row + "," + b.col];
+        var nb = [[b.row - 1, b.col], [b.row + 1, b.col], [b.row, b.col - 1], [b.row, b.col + 1]];
+        for (var k = 0; k < nb.length; k++) {
+          var key = nb[k][0] + "," + nb[k][1];
+          if (inGroup[key] && dist[key] === undefined) { dist[key] = d + 1; queue.push(inGroup[key]); }
+        }
+      }
+
+      var cx = 0, cy = 0;
+      for (var i = 0; i < order.length; i++) {
+        var ob = order[i];
+        var delay = dist[ob.row + "," + ob.col] * POP_RING_DELAY;
+        ob.alive = false;
+        ob.popAt = elapsedTime + delay;
+        ob.flash = delay + 0.05;
+        SFX.popNote(i, delay);
+        cx += ob.x + ob.w / 2;
+        cy += ob.y + ob.h / 2;
+      }
+      cx /= n; cy /= n;
+      rebuildCells();
+
+      var label = "+" + pts + (mult > 1 ? "  ×" + mult : "");
+      spawnScorePopup(cx, cy, label, COLORS[brick.colorKey].highlight, n >= HITSTOP_MIN_GROUP);
+      if (n >= HITSTOP_MIN_GROUP) hitstop = 0.05;
+      triggerShake(Math.min(6, 1 + n * 0.35), 0.12 + Math.min(0.25, n * 0.015));
+      tryDropPowerup(cx, cy, n);
+      return n;
+    }
+
+    /* Break a single brick (mismatch / neutral / stone). Returns true if destroyed. */
+    function damageBrick(b) {
+      b.hits--;
+      b.flash = 0.08;
+      if (b.hits > 0) {
+        if (b.stone) SFX.stoneHit(); else SFX.toughHit();
+        return false;
+      }
+      b.alive = false;
+      b.dissolve = 0.3;
+      score += SINGLE_BREAK_POINTS;
+      bricksDestroyed++;
+      spawnBrickParticles(b, 1);
+      rebuildCells();
+      if (b.stone) SFX.stoneHit();
+      return true;
+    }
+
+    /* What happens when `ball` strikes `b`. */
+    function resolveHit(ball, b) {
+      if (b.stone) {                       // stone: never paints, never breaks a streak
+        damageBrick(b);
+        return "stone";
+      }
+      if (ball.prism) {                    // prism: pops whatever it touches
+        ball.prism = false;
+        ball.colorKey = b.colorKey;
+        popGroup(b);
+        return "prism";
+      }
+      if (ball.colorKey && ball.colorKey === b.colorKey) {
+        popGroup(b);
+        return "pop";
+      }
+      damageBrick(b);
+      if (ball.locked) {                   // perfect-bounce lock absorbs one mismatch
+        ball.locked = false;
+        SFX.lockSpent();
+        return "locked";
+      }
+      ball.colorKey = b.colorKey;
+      streak = 0;
+      SFX.paint();
+      return "paint";
+    }
+
+    /* ── Perfect bounce ── */
+    function isPerfect(pressMs, contactMs) {
+      return Math.abs(pressMs - contactMs) <= PERFECT_WINDOW_MS;
+    }
+
+    function lockBall(ball) {
+      ball.locked = true;
+      ball.perfectUsed = true;
+      ball.lockFlash = 0.25;
+      SFX.perfect();
+      spawnScorePopup(ball.x, ball.y - 14, "PERFECT", "#e8dcc8", false);
+    }
+
+    /* Called on click / Space while a ball is in flight */
+    function registerPress(t) {
+      if (t < pressLockoutUntil) return false;
+      lastPressTime = t;
+      var locked = false;
+      for (var i = 0; i < balls.length; i++) {
+        var b = balls[i];
+        if (!b.attached && !b.perfectUsed && isPerfect(t, b.lastPaddleTime)) { lockBall(b); locked = true; }
+      }
+      // If no ball has touched yet, the press may still be early-perfect for an upcoming contact.
+      // A press that never becomes perfect costs a short lockout (checked on contact / expiry).
+      return locked;
+    }
+
+    /* Called when a ball touches the paddle at time t */
+    function registerContact(ball, t) {
+      ball.lastPaddleTime = t;
+      ball.perfectUsed = false;
+      if (isPerfect(lastPressTime, t)) {
+        lockBall(ball);
+        lastPressTime = -1e9;            // one press, one lock
+      }
+    }
+
+    /* Expire stale presses: a press that matched nothing triggers the anti-mash lockout */
+    function expirePress(t) {
+      if (lastPressTime > 0 && t - lastPressTime > PERFECT_WINDOW_MS) {
+        var anyLockedByIt = false;
+        for (var i = 0; i < balls.length; i++) {
+          if (balls[i].perfectUsed && isPerfect(lastPressTime, balls[i].lastPaddleTime)) anyLockedByIt = true;
+        }
+        if (!anyLockedByIt) pressLockoutUntil = lastPressTime + PRESS_COOLDOWN_MS;
+        lastPressTime = -1e9;
+      }
+    }
+
+    /* ══════════════════════════════════════════════════════
+       Juice
+       ══════════════════════════════════════════════════════ */
     function triggerShake(intensity, duration) {
-      if (intensity > shakeIntensity) {
+      if (intensity >= shakeIntensity || screenShake <= 0) {
         shakeIntensity = intensity;
         screenShake = duration;
       }
     }
 
-    /* ── Juice: destruction particles ── */
-    var particles = [];
-
-    function spawnBrickParticles(brick) {
-      var palette = COLORS[brick.colorKey] || COLORS.cyan;
+    function spawnBrickParticles(brick, multiplier) {
+      var palette = COLORS[brick.colorKey];
       var cx = brick.x + brick.w / 2;
       var cy = brick.y + brick.h / 2;
-      var count = 5 + Math.floor(Math.random() * 4);
+      ripples.push({ x: cx, y: cy, radius: 0, maxRadius: Math.max(brick.w, brick.h) * 1.2,
+                     color: palette.highlight, life: 0.35, maxLife: 0.35 });
+      var count = Math.max(2, Math.floor((3 + Math.floor(Math.random() * 3)) * (multiplier || 1)));
       for (var p = 0; p < count; p++) {
-        var angle = Math.random() * Math.PI * 2;
-        var speed = 60 + Math.random() * 140;
+        var life = 0.6 + Math.random() * 0.4;
         particles.push({
-          x: cx + (Math.random() - 0.5) * brick.w * 0.6,
+          x: cx + (Math.random() - 0.5) * brick.w * 0.8,
           y: cy + (Math.random() - 0.5) * brick.h * 0.6,
-          vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed - 50,
-          size: 2 + Math.random() * 3,
-          color: Math.random() < 0.5 ? palette.base : palette.highlight,
-          life: 0.35 + Math.random() * 0.25,
-          maxLife: 0
+          vx: (Math.random() - 0.5) * 15, vy: -20 - Math.random() * 30,
+          size: 2 + Math.random() * 2.5,
+          color: Math.random() < 0.5 ? palette.highlight : palette.base,
+          life: life, maxLife: life, noGravity: true, round: true
         });
-        particles[particles.length - 1].maxLife = particles[particles.length - 1].life;
       }
     }
 
-    /* ── Juice: floating score popups ── */
-    var scorePopups = [];
-
-    function spawnScorePopup(x, y, text, color) {
-      scorePopups.push({
-        x: x, y: y,
-        text: text,
-        color: color || "#fff",
-        timer: 1.0,
-        maxTimer: 1.0
-      });
+    function spawnScorePopup(x, y, text, color, big) {
+      scorePopups.push({ x: x, y: y, text: text, color: color || "rgba(200,200,196,0.85)",
+                         timer: big ? 1.4 : 0.9, maxTimer: big ? 1.4 : 0.9, big: !!big });
     }
 
-    /* ── Daily seed ── */
-    var dailySeed = fnv(todayKey());
-    var rng;
-
-    /* ── Ball helpers ── */
+    /* ══════════════════════════════════════════════════════
+       Balls & power-ups
+       ══════════════════════════════════════════════════════ */
     function createBall(x, y, vx, vy, speed, attached) {
-      return { x: x, y: y, vx: vx, vy: vy, speed: speed, attached: attached, burner: false };
+      return { x: x, y: y, vx: vx, vy: vy, speed: speed, attached: attached,
+               colorKey: null, locked: false, prism: false, perfectUsed: false,
+               lastPaddleTime: -1e9, lockFlash: 0, trail: [] };
     }
 
     function attachBall() {
-      balls = [];
-      var launchAngle = -90 + (Math.random() * 60 - 30);
-      var rad = launchAngle * Math.PI / 180;
-      var ball = createBall(
-        paddleX,
-        PADDLE_Y - BALL_R,
-        Math.cos(rad) * BALL_INIT_SPEED,
-        Math.sin(rad) * BALL_INIT_SPEED,
-        BALL_INIT_SPEED,
-        true
-      );
-      balls.push(ball);
+      var speed = waveParams(currentWave).ballMin;
+      var rad = (-90 + (dropRng() * 60 - 30)) * Math.PI / 180;
+      balls = [createBall(paddleX, PADDLE_Y - BALL_R, Math.cos(rad) * speed, Math.sin(rad) * speed, speed, true)];
+    }
+
+    function splitBall(src) {
+      var spd = Math.sqrt(src.vx * src.vx + src.vy * src.vy) || src.speed;
+      var base = Math.atan2(src.vy, src.vx);
+      var off = 30 * Math.PI / 180;
+      [base + off, base - off].forEach(function (a) {
+        var nb = createBall(src.x, src.y, Math.cos(a) * spd, Math.sin(a) * spd, src.speed, false);
+        nb.colorKey = src.colorKey;
+        balls.push(nb);
+      });
     }
 
     function launchBalls() {
-      if (gameOver) return;
+      if (gameOver || paused || waveTransition > 0) return false;
       var launched = false;
       for (var i = 0; i < balls.length; i++) {
-        if (balls[i].attached) {
-          balls[i].attached = false;
-          launched = true;
-        }
+        if (balls[i].attached) { balls[i].attached = false; launched = true; }
+      }
+      if (launched) {
+        SFX.ballLaunch();
+        while (pendingMultiball > 0 && balls.length) { pendingMultiball--; splitBall(balls[0]); }
       }
       return launched;
     }
 
-    /* ── Brick helpers ── */
-    function brickGridRow(brick) {
-      var y = (brick.targetY !== undefined) ? brick.targetY : brick.y;
-      return Math.round((y - GRID_Y) / (BRICK_H + BRICK_GAP_Y));
+    function tryDropPowerup(x, y, groupSize) {
+      var chance = Math.min(0.5, groupSize * 0.05);
+      if (dropRng() >= chance) return;
+      var total = 0;
+      for (var i = 0; i < POWERUP_TYPES.length; i++) total += POWERUP_TYPES[i].weight;
+      var roll = dropRng() * total, acc = 0, pick = POWERUP_TYPES[0];
+      for (var j = 0; j < POWERUP_TYPES.length; j++) {
+        acc += POWERUP_TYPES[j].weight;
+        if (roll < acc) { pick = POWERUP_TYPES[j]; break; }
+      }
+      powerups.push({ x: x, y: y, type: pick.type, color: pick.color, letter: pick.letter });
     }
 
-    function brickGridCol(brick) {
-      return Math.round((brick.x - GRID_X) / (BRICK_W + BRICK_GAP_X));
-    }
-
-    function findBrickAt(gridRow, gridCol) {
-      for (var i = 0; i < bricks.length; i++) {
-        if (!bricks[i].alive) continue;
-        if (brickGridRow(bricks[i]) === gridRow && brickGridCol(bricks[i]) === gridCol) {
-          return bricks[i];
-        }
-      }
-      return null;
-    }
-
-    /* ── Brick generation ── */
-    function generateBricks() {
-      rng = mulberry32(dailySeed);
-      bricks = [];
-
-      for (var r = 0; r < ROWS; r++) {
-        for (var c = 0; c < COLS; c++) {
-          if (rng() > 0.75) continue;
-
-          var typeRoll = rng();
-          var type, hits, points;
-          if (typeRoll < 0.08) {
-            type = "bonus"; hits = 1; points = 50;
-          } else if (typeRoll < 0.28) {
-            type = "tough"; hits = 2; points = 25;
-          } else {
-            type = "normal"; hits = 1; points = 10;
-          }
-
-          var colorKey = COLOR_KEYS[Math.floor(rng() * COLOR_KEYS.length)];
-          var bx = GRID_X + c * (BRICK_W + BRICK_GAP_X);
-          var by = GRID_Y + r * (BRICK_H + BRICK_GAP_Y);
-
-          bricks.push({
-            x: bx, y: by, w: BRICK_W, h: BRICK_H,
-            type: type, hits: hits, maxHits: hits, points: points,
-            colorKey: colorKey, alive: true,
-            flashTimer: 0
-          });
-        }
-      }
-
-      // Enforce minimum 20 bricks
-      if (countAlive() < 20) {
-        bricks = [];
-        for (var r2 = 0; r2 < ROWS; r2++) {
-          for (var c2 = 0; c2 < COLS; c2++) {
-            if (rng() > 0.5) continue;
-            var bx2 = GRID_X + c2 * (BRICK_W + BRICK_GAP_X);
-            var by2 = GRID_Y + r2 * (BRICK_H + BRICK_GAP_Y);
-            bricks.push({
-              x: bx2, y: by2, w: BRICK_W, h: BRICK_H,
-              type: "normal", hits: 1, maxHits: 1, points: 10,
-              colorKey: COLOR_KEYS[Math.floor(rng() * COLOR_KEYS.length)],
-              alive: true, flashTimer: 0
-            });
-          }
-        }
-      }
-
-      if (countAlive() < 20) {
-        bricks = [];
-        for (var r3 = 0; r3 < ROWS; r3++) {
-          for (var c3 = 0; c3 < COLS; c3++) {
-            var bx3 = GRID_X + c3 * (BRICK_W + BRICK_GAP_X);
-            var by3 = GRID_Y + r3 * (BRICK_H + BRICK_GAP_Y);
-            bricks.push({
-              x: bx3, y: by3, w: BRICK_W, h: BRICK_H,
-              type: "normal", hits: 1, maxHits: 1, points: 10,
-              colorKey: COLOR_KEYS[Math.floor(rng() * COLOR_KEYS.length)],
-              alive: true, flashTimer: 0
-            });
-          }
-        }
+    function applyPowerup(pu) {
+      SFX.powerupCatch();
+      if (pu.type === "widen") {
+        paddleW = PADDLE_W_WIDE;
+        widenTimer = WIDEN_DURATION;
+      } else if (pu.type === "multiball") {
+        var src = null;
+        for (var i = 0; i < balls.length; i++) if (!balls[i].attached) { src = balls[i]; break; }
+        if (src) splitBall(src);
+        else pendingMultiball++;           // ball on paddle: fires on launch
+      } else if (pu.type === "prism") {
+        for (var k = 0; k < balls.length; k++) balls[k].prism = true;
       }
     }
 
-    function countAlive() {
-      var c = 0;
-      for (var i = 0; i < bricks.length; i++) {
-        if (bricks[i].alive) c++;
-      }
-      return c;
+    /* ══════════════════════════════════════════════════════
+       Waves, game over, reset
+       ══════════════════════════════════════════════════════ */
+    function startWave(w) {
+      currentWave = w;
+      waveElapsed = 0;
+      riseTimer = 0;
+      riseWarn = 0;
+      nextRow = null;
+      powerups = [];
+      pendingMultiball = 0;
+      widenTimer = 0;
+      paddleW = PADDLE_W;
+      buildWave(w);
+      attachBall();
     }
 
-    /* ── Rising tide: spawn new row at top, push bricks down ── */
-    function spawnRisingRow() {
-      totalRowsSpawned++;
-      var rowShift = BRICK_H + BRICK_GAP_Y;
-
-      for (var i = 0; i < bricks.length; i++) {
-        if (bricks[i].alive) {
-          var currentTarget = (bricks[i].targetY !== undefined) ? bricks[i].targetY : bricks[i].y;
-          bricks[i].targetY = currentTarget + rowShift;
-        }
-      }
-
-      // Check danger line
-      for (var j = 0; j < bricks.length; j++) {
-        if (bricks[j].alive && bricks[j].targetY + bricks[j].h > DANGER_LINE_Y) {
-          triggerGameOver();
-          return;
-        }
-      }
-
-      var newRowY = GRID_Y;
-      var fillRate = Math.min(0.65, 0.4 + totalRowsSpawned * 0.005);
-      var hasTough = (totalRowsSpawned % 5 === 0);
-      var hasBonus = (totalRowsSpawned % 8 === 0);
-      var toughCol = hasTough ? Math.floor(rng() * COLS) : -1;
-      var bonusCol = hasBonus ? Math.floor(rng() * COLS) : -1;
-
-      for (var c = 0; c < COLS; c++) {
-        if (rng() > fillRate) continue;
-
-        var type = "normal";
-        var hits = 1;
-        var points = 10;
-
-        if (c === toughCol) {
-          type = "tough"; hits = 2; points = 25;
-        } else if (c === bonusCol) {
-          type = "bonus"; hits = 1; points = 50;
-        }
-
-        var colorKey = COLOR_KEYS[Math.floor(rng() * COLOR_KEYS.length)];
-        var bx = GRID_X + c * (BRICK_W + BRICK_GAP_X);
-
-        bricks.push({
-          x: bx, y: newRowY, w: BRICK_W, h: BRICK_H,
-          type: type, hits: hits, maxHits: hits, points: points,
-          colorKey: colorKey, alive: true,
-          flashTimer: 0
-        });
-      }
+    function startWaveTransition() {
+      waveBonus = 250 * currentWave;
+      score += waveBonus;
+      waveTransition = 2.0;
+      waveTransitionText = "WAVE " + (currentWave + 1);
+      waveTransitionSub = waveParams(currentWave + 1).name;
+      SFX.waveComplete();
     }
 
-    /* ── Color chain: flood-fill same-color adjacency ── */
-    function findConnectedGroup(brick) {
-      var targetColor = brick.colorKey;
-      var visited = {};
-      var group = [];
-      var startRow = brickGridRow(brick);
-      var startCol = brickGridCol(brick);
-      var queue = [{ r: startRow, c: startCol }];
-      visited[startRow + "," + startCol] = true;
-
-      while (queue.length > 0) {
-        var pos = queue.shift();
-        var found = findBrickAt(pos.r, pos.c);
-        if (!found || !found.alive || found.colorKey !== targetColor) continue;
-        group.push(found);
-
-        var neighbors = [
-          { r: pos.r - 1, c: pos.c },
-          { r: pos.r + 1, c: pos.c },
-          { r: pos.r, c: pos.c - 1 },
-          { r: pos.r, c: pos.c + 1 }
-        ];
-
-        for (var n = 0; n < neighbors.length; n++) {
-          var key = neighbors[n].r + "," + neighbors[n].c;
-          if (!visited[key]) {
-            visited[key] = true;
-            queue.push(neighbors[n]);
-          }
-        }
-      }
-
-      return group;
+    function loadHighScores() {
+      return {
+        score: parseInt(localStorage.getItem("bb2HighScore"), 10) || 0,
+        wave: parseInt(localStorage.getItem("bb2HighWave"), 10) || 0,
+        pop: parseInt(localStorage.getItem("bb2BiggestPop"), 10) || 0,
+        streak: parseInt(localStorage.getItem("bb2BestStreak"), 10) || 0,
+        games: parseInt(localStorage.getItem("bb2GamesPlayed"), 10) || 0
+      };
     }
 
-    /* ── Find all chain groups (3+ connected same-color) ── */
-    function findAllChainGroups() {
-      var visited = {};
-      var groups = [];
-      for (var i = 0; i < bricks.length; i++) {
-        var b = bricks[i];
-        if (!b.alive) continue;
-        var key = brickGridRow(b) + "," + brickGridCol(b);
-        if (visited[key]) continue;
-        var group = findConnectedGroup(b);
-        for (var g = 0; g < group.length; g++) {
-          visited[brickGridRow(group[g]) + "," + brickGridCol(group[g])] = true;
-        }
-        if (group.length >= 3) groups.push(group);
-      }
-      return groups;
+    function saveHighScores() {
+      var hs = loadHighScores();
+      var isNew = score > hs.score;
+      try {
+        if (isNew) localStorage.setItem("bb2HighScore", score);
+        if (currentWave > hs.wave) localStorage.setItem("bb2HighWave", currentWave);
+        if (biggestPop > hs.pop) localStorage.setItem("bb2BiggestPop", biggestPop);
+        if (bestStreak > hs.streak) localStorage.setItem("bb2BestStreak", bestStreak);
+        localStorage.setItem("bb2GamesPlayed", hs.games + 1);
+      } catch (e) {}
+      return isNew;
     }
 
-    /* ── Gravity: drop bricks to fill column gaps (returns indices of moved bricks) ── */
-    function runGravity() {
-      var moved = [];
-      var changed = true;
-      var maxIter = bricks.length * 2 + 1;
-      while (changed && maxIter-- > 0) {
-        changed = false;
-        for (var i = 0; i < bricks.length; i++) {
-          var b = bricks[i];
-          if (!b.alive) continue;
-          var effectiveY = (b.targetY !== undefined) ? b.targetY : b.y;
-          var row = Math.round((effectiveY - GRID_Y) / (BRICK_H + BRICK_GAP_Y));
-          var col = brickGridCol(b);
-          var belowRow = row + 1;
-          var belowY = GRID_Y + belowRow * (BRICK_H + BRICK_GAP_Y);
-
-          if (belowY > PADDLE_Y - PADDLE_H - BRICK_H) continue;
-
-          var below = null;
-          for (var j = 0; j < bricks.length; j++) {
-            if (bricks[j].alive && bricks[j] !== b) {
-              var ey = (bricks[j].targetY !== undefined) ? bricks[j].targetY : bricks[j].y;
-              var bRow = Math.round((ey - GRID_Y) / (BRICK_H + BRICK_GAP_Y));
-              if (bRow === belowRow && brickGridCol(bricks[j]) === col) {
-                below = bricks[j];
-                break;
-              }
-            }
-          }
-          if (!below) {
-            var hasLower = false;
-            for (var k = 0; k < bricks.length; k++) {
-              if (bricks[k].alive && bricks[k] !== b) {
-                var eyk = (bricks[k].targetY !== undefined) ? bricks[k].targetY : bricks[k].y;
-                var kRow = Math.round((eyk - GRID_Y) / (BRICK_H + BRICK_GAP_Y));
-                if (brickGridCol(bricks[k]) === col && kRow > row) {
-                  hasLower = true;
-                  break;
-                }
-              }
-            }
-            if (hasLower) {
-              b.targetY = belowY;
-              b.gravityDrop = true;
-              if (moved.indexOf(i) === -1) moved.push(i);
-              changed = true;
-            }
-          }
-        }
-      }
-      return moved;
-    }
-
-    /* ── Cascade: clear chain groups triggered by moved/placed bricks (chain-reaction-style) ── */
-    var _cascadeDepth = 0;
-    function cascadeCheck(triggerIndices) {
-      _cascadeDepth++;
-      if (_cascadeDepth > 10) { _cascadeDepth--; return; }
-
-      var triggerSet = {};
-      for (var t = 0; t < triggerIndices.length; t++) {
-        triggerSet[triggerIndices[t]] = true;
-      }
-
-      var chainGroups = findAllChainGroups();
-      var clearedAny = false;
-
-      for (var g = 0; g < chainGroups.length; g++) {
-        var group = chainGroups[g];
-        var hasTrigger = false;
-        for (var j = 0; j < group.length; j++) {
-          var idx = bricks.indexOf(group[j]);
-          if (triggerSet[idx]) { hasTrigger = true; break; }
-        }
-        if (!hasTrigger) continue;
-
-        clearedAny = true;
-        chainCounter++;
-        chainTimer = CHAIN_TIMEOUT;
-        if (chainCounter > longestChain) longestChain = chainCounter;
-        var mult = chainMultiplier(chainCounter);
-        var cx = 0, cy = 0, totalPts = 0;
-        for (var k = 0; k < group.length; k++) {
-          var gb = group[k];
-          gb.alive = false;
-          gb.flashTimer = 0.15;
-          var pts = gb.points * mult;
-          score += pts;
-          totalPts += pts;
-          cx += gb.x + gb.w / 2;
-          cy += gb.y + gb.h / 2;
-          spawnBrickParticles(gb);
-          trySpawnPowerup(gb.x + gb.w / 2, gb.y + gb.h / 2);
-        }
-        cx /= group.length;
-        cy /= group.length;
-        spawnScorePopup(cx, cy, "CHAIN x" + chainCounter + "  +" + totalPts, COLORS[group[0].colorKey].highlight);
-        triggerShake(3 + chainCounter, 0.2);
-      }
-
-      if (clearedAny) {
-        var moved = runGravity();
-        if (moved.length > 0) {
-          cascadeCheck(moved);
-        }
-      }
-
-      _cascadeDepth--;
-    }
-
-    function chainMultiplier(chain) {
-      if (chain <= 1) return 1;
-      if (chain === 2) return 3;
-      if (chain === 3) return 6;
-      if (chain === 4) return 10;
-      return 10 + (chain - 4) * 5;
-    }
-
-    /* ── Game over / reset ── */
     function triggerGameOver() {
+      if (gameOver) return;
       gameOver = true;
-      triggerShake(8, 0.4);
-      var minutes = Math.floor(elapsedTime / 60);
-      var survivalBonus = 100 * minutes;
-      score += survivalBonus;
+      deathTimer = 1.0;
+      SFX.gameOver();
+      for (var i = 0; i < bricks.length; i++) {
+        if (bricks[i].alive) { bricks[i].alive = false; bricks[i].dissolve = 0.9; }
+      }
+      rebuildCells();
+    }
+
+    function showGameOverDialog() {
+      var isNewHigh = saveHighScores();
       gameoverTitle.textContent = "Game Over";
       gameoverLabel.textContent = "Final Score";
       finalScoreEl.textContent = score;
-      var survMin = Math.floor(elapsedTime / 60);
-      var survSec = Math.floor(elapsedTime % 60);
-      finalStatsEl.textContent = "Survived: " + survMin + "m " + survSec + "s" +
-        (longestChain > 1 ? " \u00b7 Best chain: \u00d7" + longestChain : "");
+      var m = Math.floor(elapsedTime / 60), s = Math.floor(elapsedTime % 60);
+      var html = "<div>Wave reached: " + currentWave + "</div>";
+      html += "<div>Bricks broken: " + bricksDestroyed + "</div>";
+      if (biggestPop > 1) html += "<div>Biggest pop: " + biggestPop + " bricks</div>";
+      if (bestStreak > 1) html += "<div>Best streak: " + bestStreak + " pops</div>";
+      html += "<div>Time: " + m + "m " + s + "s</div>";
+      finalStatsEl.innerHTML = html;
+      if (isNewHigh) {
+        newHighBanner.innerHTML = '<div class="new-high">★ NEW HIGH SCORE! ★</div>';
+        SFX.newHighScore();
+      } else {
+        newHighBanner.innerHTML = "";
+      }
       gameoverOverlay.classList.add("active");
     }
 
     function resetGame() {
-      score = 0;
+      score = 0; displayScore = 0;
       lives = MAX_LIVES;
-      gameOver = false;
-      powerups = [];
-      widenTimer = 0;
-      burnerTimer = 0;
-      freezeTimer = 0;
-      paddleW = PADDLE_W;
-      paddleX = VW / 2;
-      riseTimer = 0;
-      riseInterval = 16;
+      gameOver = false; paused = false;
       elapsedTime = 0;
-      totalRowsSpawned = 0;
-      chainCounter = 0;
-      longestChain = 0;
-      chainTimer = 0;
-      risingBricks = [];
-      risingBrickTimer = RISING_BRICK_INTERVAL_MIN + Math.random() * (RISING_BRICK_INTERVAL_MAX - RISING_BRICK_INTERVAL_MIN);
-      particles = [];
-      scorePopups = [];
-      screenShake = 0;
-      shakeIntensity = 0;
-      dailySeed = fnv(todayKey());
-      generateBricks();
-      attachBall();
+      streak = 0; bestStreak = 0; biggestPop = 0; bricksDestroyed = 0;
+      waveTransition = 0; hitstop = 0; deathTimer = 0;
+      screenShake = 0; shakeIntensity = 0; paddleFlashTimer = 0;
+      lastPressTime = -1e9; pressLockoutUntil = 0;
+      particles = []; ripples = []; scorePopups = [];
+      paddleX = VW / 2;
+      startWave(1);
       gameoverOverlay.classList.remove("active");
     }
 
-    /* ── Power-up spawn (weighted) ── */
-    function trySpawnPowerup(bx, by) {
-      if (Math.random() >= POWERUP_SPAWN_CHANCE) return;
-      var roll = Math.random() * POWERUP_TOTAL_WEIGHT;
-      var accum = 0;
-      var pick = POWERUP_TYPES[0];
-      for (var i = 0; i < POWERUP_TYPES.length; i++) {
-        accum += POWERUP_TYPES[i].weight;
-        if (roll < accum) { pick = POWERUP_TYPES[i]; break; }
-      }
-      powerups.push({
-        x: bx, y: by,
-        type: pick.type,
-        color: pick.color,
-        letter: pick.letter
-      });
+    /* ══════════════════════════════════════════════════════
+       Input
+       ══════════════════════════════════════════════════════ */
+    function onPress() {
+      ensureAudio();
+      if (!gameStarted || gameOver || paused) return;
+      if (launchBalls()) return;
+      registerPress(performance.now());
     }
 
-    function applyPowerup(pu) {
-      if (pu.type === "widen") {
-        paddleW = Math.min(PADDLE_W_MAX, PADDLE_W + PADDLE_W_GROW);
-        widenTimer = POWERUP_TIMER_DURATION;
-      } else if (pu.type === "multiball") {
-        var src = null;
-        for (var i = 0; i < balls.length; i++) {
-          if (!balls[i].attached) { src = balls[i]; break; }
-        }
-        if (src) {
-          var currentSpeed = Math.sqrt(src.vx * src.vx + src.vy * src.vy);
-          if (currentSpeed === 0) currentSpeed = src.speed;
-          var baseAngle = Math.atan2(src.vy, src.vx);
-          var offset = 30 * Math.PI / 180;
-          var b1 = createBall(src.x, src.y,
-            Math.cos(baseAngle + offset) * currentSpeed,
-            Math.sin(baseAngle + offset) * currentSpeed,
-            src.speed, false);
-          b1.burner = src.burner;
-          var b2 = createBall(src.x, src.y,
-            Math.cos(baseAngle - offset) * currentSpeed,
-            Math.sin(baseAngle - offset) * currentSpeed,
-            src.speed, false);
-          b2.burner = src.burner;
-          balls.push(b1);
-          balls.push(b2);
-        }
-      } else if (pu.type === "burner") {
-        burnerTimer = POWERUP_TIMER_DURATION;
-        for (var j = 0; j < balls.length; j++) {
-          balls[j].burner = true;
-        }
-      } else if (pu.type === "freeze") {
-        freezeTimer = 15;
-      }
+    function setPaused(p) {
+      if (!gameStarted || gameOver) return;
+      paused = p;
+      try {
+        if (paused && audioCtx) audioCtx.suspend();
+        else if (!paused && audioCtx) audioCtx.resume();
+      } catch (e) {}
     }
 
-    /* ── Input handling ── */
     window.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") { e.preventDefault(); setPaused(!paused); return; }
+      if (paused) return;
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-        e.preventDefault();
-        keys[e.key] = true;
-        usePointer = false;
+        e.preventDefault(); keys[e.key] = true; usePointer = false;
       }
       if (e.key === " " || e.key === "Spacebar") {
         e.preventDefault();
-        if (gameStarted && !gameOver) {
-          launchBalls();
-        }
+        if (!e.repeat) onPress();
       }
     });
+    window.addEventListener("keyup", function (e) { keys[e.key] = false; });
 
-    window.addEventListener("keyup", function (e) {
-      keys[e.key] = false;
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) setPaused(true);
     });
 
-    window.addEventListener("pointermove", function (e) {
-      if (!gameStarted || gameOver) return;
-      usePointer = true;
-      var sx = scaleX();
-      paddleX = e.clientX / sx;
+    function movePaddleTo(clientX) {
+      paddleX = clientX / scaleX();
       paddleX = Math.max(paddleW / 2, Math.min(VW - paddleW / 2, paddleX));
+    }
+
+    window.addEventListener("pointermove", function (e) {
+      if (!gameStarted || gameOver || paused) return;
+      usePointer = true;
+      movePaddleTo(e.clientX);
     });
 
     window.addEventListener("touchmove", function (e) {
-      if (!gameStarted || gameOver) return;
+      if (!gameStarted || gameOver || paused) return;
       e.preventDefault();
       usePointer = true;
-      var sx = scaleX();
-      paddleX = e.touches[0].clientX / sx;
-      paddleX = Math.max(paddleW / 2, Math.min(VW - paddleW / 2, paddleX));
+      movePaddleTo(e.touches[0].clientX);
     }, { passive: false });
 
+    var muteBtnBounds = null;
     canvas.addEventListener("pointerdown", function (e) {
+      var mb = muteBtnBounds;
+      if (mb && e.clientX >= mb.x && e.clientX <= mb.x + mb.w && e.clientY >= mb.y && e.clientY <= mb.y + mb.h) {
+        sfxMuted = !sfxMuted;
+        try { localStorage.setItem("bbMuted", sfxMuted ? "1" : "0"); } catch (err) {}
+        return;                            // mute click never launches the ball
+      }
+      if (paused) { setPaused(false); return; }
       if (!gameStarted || gameOver) return;
       usePointer = true;
-      var sx = scaleX();
-      paddleX = e.clientX / sx;
-      paddleX = Math.max(paddleW / 2, Math.min(VW - paddleW / 2, paddleX));
-      launchBalls();
+      movePaddleTo(e.clientX);
+      onPress();
     });
 
-    /* ── Collision: ball vs bricks ── */
+    /* ══════════════════════════════════════════════════════
+       Collision
+       ══════════════════════════════════════════════════════ */
     function ballBrickCollision(ball) {
       for (var i = 0; i < bricks.length; i++) {
         var b = bricks[i];
         if (!b.alive) continue;
-        if (b.flashTimer > 0) continue;
-
         var closestX = Math.max(b.x, Math.min(ball.x, b.x + b.w));
         var closestY = Math.max(b.y, Math.min(ball.y, b.y + b.h));
         var dx = ball.x - closestX;
         var dy = ball.y - closestY;
         var distSq = dx * dx + dy * dy;
+        if (distSq > BALL_R * BALL_R) continue;
 
-        if (distSq <= BALL_R * BALL_R) {
-          if (!ball.burner) {
-            var overlapLeft = (ball.x + BALL_R) - b.x;
-            var overlapRight = (b.x + b.w) - (ball.x - BALL_R);
-            var overlapTop = (ball.y + BALL_R) - b.y;
-            var overlapBottom = (b.y + b.h) - (ball.y - BALL_R);
-            var minOverlapX = Math.min(overlapLeft, overlapRight);
-            var minOverlapY = Math.min(overlapTop, overlapBottom);
+        var overlapLeft = (ball.x + BALL_R) - b.x;
+        var overlapRight = (b.x + b.w) - (ball.x - BALL_R);
+        var overlapTop = (ball.y + BALL_R) - b.y;
+        var overlapBottom = (b.y + b.h) - (ball.y - BALL_R);
+        var minX = Math.min(overlapLeft, overlapRight);
+        var minY = Math.min(overlapTop, overlapBottom);
+        if (Math.abs(minX - minY) < 1) { ball.vx = -ball.vx; ball.vy = -ball.vy; }
+        else if (minX < minY) ball.vx = -ball.vx;
+        else ball.vy = -ball.vy;
 
-            if (Math.abs(minOverlapX - minOverlapY) < 1) {
-              ball.vx = -ball.vx;
-              ball.vy = -ball.vy;
-            } else if (minOverlapX < minOverlapY) {
-              ball.vx = -ball.vx;
-            } else {
-              ball.vy = -ball.vy;
-            }
-
-            // Push ball out of brick to prevent re-collision
-            var sepDist = BALL_R - Math.sqrt(distSq) + 0.5;
-            if (sepDist > 0 && distSq > 0) {
-              var sepLen = Math.sqrt(distSq);
-              ball.x += (dx / sepLen) * sepDist;
-              ball.y += (dy / sepLen) * sepDist;
-            } else if (distSq === 0) {
-              if (minOverlapX < minOverlapY) {
-                ball.x += (overlapLeft < overlapRight ? -1 : 1) * minOverlapX;
-              } else {
-                ball.y += (overlapTop < overlapBottom ? -1 : 1) * minOverlapY;
-              }
-            }
-          }
-
-          b.hits--;
-
-          if (b.hits <= 0) {
-            // Destroy single brick (chains come from gravity cascades, not direct hits)
-            b.alive = false;
-            score += b.points;
-            spawnBrickParticles(b);
-            spawnScorePopup(b.x + b.w / 2, b.y + b.h / 2, "+" + b.points);
-            trySpawnPowerup(b.x + b.w / 2, b.y + b.h / 2);
-
-            ball.speed = Math.min(BALL_MAX_SPEED, ball.speed + BALL_SPEED_INC);
-            var currentSpeed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
-            if (currentSpeed > 0) {
-              ball.vx = (ball.vx / currentSpeed) * ball.speed;
-              ball.vy = (ball.vy / currentSpeed) * ball.speed;
-            }
-
-            // Gravity may trigger cascade chains (Puyo Puyo-style)
-            var moved = runGravity();
-            if (moved.length > 0) {
-              cascadeCheck(moved);
-            }
-          } else {
-            // Brick took a hit but didn't die (tough brick)
-            triggerShake(1.5, 0.08);
-          }
-
-          if (!ball.burner) break;
+        if (distSq > 0) {
+          var len = Math.sqrt(distSq);
+          var sep = BALL_R - len + 0.5;
+          ball.x += (dx / len) * sep;
+          ball.y += (dy / len) * sep;
+        } else if (minX < minY) {
+          ball.x += (overlapLeft < overlapRight ? -1 : 1) * minX;
+        } else {
+          ball.y += (overlapTop < overlapBottom ? -1 : 1) * minY;
         }
+
+        resolveHit(ball, b);
+
+        var p = waveParams(currentWave);
+        ball.speed = Math.min(p.ballMax, ball.speed + BALL_SPEED_INC);
+        var cur = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+        if (cur > 0) { ball.vx = ball.vx / cur * ball.speed; ball.vy = ball.vy / cur * ball.speed; }
+        return;                            // one brick per substep
       }
     }
 
-    /* ── Rendering ── */
-    function drawBricks() {
-      var sx = scaleX();
-      var sy = scaleY();
-
-      var chainGroups = findAllChainGroups();
-
-      for (var i = 0; i < bricks.length; i++) {
-        var b = bricks[i];
-        if (!b.alive) continue;
-
-        var rx = b.x * sx;
-        var ry = b.y * sy;
-        var rw = b.w * sx;
-        var rh = b.h * sy;
-
-        var palette = COLORS[b.colorKey];
-        var baseColor = palette.base;
-        var highlightColor = palette.highlight;
-        var shadowColor = palette.shadow;
-
-        if (b.flashTimer > 0) {
-          baseColor = palette.shadow;
-          highlightColor = palette.shadow;
-          shadowColor = palette.highlight;
+    /* ══════════════════════════════════════════════════════
+       Update
+       ══════════════════════════════════════════════════════ */
+    function updateEffects(dt) {
+      for (var i = particles.length - 1; i >= 0; i--) {
+        var p = particles[i];
+        p.x += p.vx * dt; p.y += p.vy * dt;
+        if (!p.noGravity) p.vy += 300 * dt;
+        p.life -= dt;
+        if (p.life <= 0) particles.splice(i, 1);
+      }
+      for (var r = ripples.length - 1; r >= 0; r--) {
+        var rip = ripples[r];
+        rip.life -= dt;
+        rip.radius = rip.maxRadius * (1 - Math.max(0, rip.life) / rip.maxLife);
+        if (rip.life <= 0) ripples.splice(r, 1);
+      }
+      for (var s = scorePopups.length - 1; s >= 0; s--) {
+        scorePopups[s].timer -= dt;
+        if (scorePopups[s].timer <= 0) scorePopups.splice(s, 1);
+      }
+      if (screenShake > 0) { screenShake -= dt; if (screenShake <= 0) { screenShake = 0; shakeIntensity = 0; } }
+      for (var b = 0; b < bricks.length; b++) {
+        var br = bricks[b];
+        if (br.flash > 0) br.flash -= dt;
+        if (br.dissolve > 0) br.dissolve = Math.max(0, br.dissolve - dt);
+        if (br.popAt >= 0 && elapsedTime >= br.popAt) {
+          br.popAt = -1;
+          br.dissolve = 0.3;
+          spawnBrickParticles(br, 1.3);
         }
+      }
+      if (displayScore < score) displayScore = Math.min(score, displayScore + Math.max(50, (score - displayScore) * 5) * dt);
+      else displayScore = score;
+    }
 
-        if (b.type === "tough" && b.hits < b.maxHits) {
-          baseColor = shadowColor;
-        }
+    function update(dt, nowMs) {
+      if (waveTransition > 0) {
+        waveTransition -= dt;
+        elapsedTime += dt;
+        if (waveTransition <= 0) { waveTransition = 0; startWave(currentWave + 1); }
+        updateEffects(dt);
+        return;
+      }
 
-        ctx.fillStyle = baseColor;
-        ctx.fillRect(rx, ry, rw, rh);
+      elapsedTime += dt;
+      waveElapsed += dt;
+      var p = waveParams(currentWave);
 
-        ctx.fillStyle = highlightColor;
-        ctx.fillRect(rx, ry, rw, 1 * sy);
+      // Paddle (keyboard)
+      if (!usePointer) {
+        if (keys.ArrowLeft) paddleX -= PADDLE_SPEED * dt;
+        if (keys.ArrowRight) paddleX += PADDLE_SPEED * dt;
+      }
+      paddleX = Math.max(paddleW / 2, Math.min(VW - paddleW / 2, paddleX));
+      if (paddleFlashTimer > 0) paddleFlashTimer -= dt;
 
-        ctx.fillStyle = shadowColor;
-        ctx.fillRect(rx, ry + rh - 1 * sy, rw, 1 * sy);
+      if (widenTimer > 0) {
+        widenTimer -= dt;
+        if (widenTimer <= 0) { widenTimer = 0; paddleW = PADDLE_W; SFX.powerupExpiry(); }
+      }
 
-        if (b.type === "tough" && b.hits < b.maxHits) {
-          ctx.fillStyle = shadowColor;
-          ctx.fillRect(rx + rw * 0.1, ry + rh * 0.45, rw * 0.8, 1);
-        }
+      // Bricks slide toward their row
+      for (var si = 0; si < bricks.length; si++) {
+        var sb = bricks[si];
+        if (!sb.alive) continue;
+        var ty = rowY(sb.row);
+        if (sb.y < ty) sb.y = Math.min(ty, sb.y + BRICK_SLIDE_SPEED * dt);
+        else if (sb.y > ty) sb.y = ty;
+      }
 
-        if (b.type === "bonus") {
-          var cx = rx + rw / 2;
-          var cy = ry + rh / 2;
-          var dSize = Math.min(rw, rh) * 0.3;
-          ctx.strokeStyle = highlightColor;
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(cx, cy - dSize);
-          ctx.lineTo(cx + dSize, cy);
-          ctx.lineTo(cx, cy + dSize);
-          ctx.lineTo(cx - dSize, cy);
-          ctx.closePath();
-          ctx.stroke();
+      // Rising rows, telegraphed
+      if (p.rising) {
+        if (riseWarn > 0) {
+          riseWarn -= dt;
+          if (riseWarn <= 0) { riseWarn = 0; dropRisingRow(nextRow); nextRow = null; riseTimer = 0; }
+        } else {
+          riseTimer += dt;
+          var due = (waveElapsed < p.riseFirst + ROW_WARN_TIME) ? p.riseFirst : p.riseEvery;
+          if (riseTimer >= due) {
+            nextRow = planRisingRow();
+            riseWarn = ROW_WARN_TIME;
+            SFX.rowWarn();
+          }
         }
       }
 
-      // Chain outlines
-      for (var ci = 0; ci < chainGroups.length; ci++) {
-        var grp = chainGroups[ci];
-        var palette2 = COLORS[grp[0].colorKey];
-        ctx.strokeStyle = palette2.highlight;
-        ctx.globalAlpha = 0.5 + 0.15 * Math.sin(elapsedTime * 4);
-        ctx.lineWidth = 1.5;
+      // Danger line — checked every frame
+      for (var di = 0; di < bricks.length; di++) {
+        if (bricks[di].alive && bricks[di].y + bricks[di].h > DANGER_LINE_Y) { triggerGameOver(); return; }
+      }
 
-        var inGroup = {};
-        for (var cj = 0; cj < grp.length; cj++) {
-          inGroup[brickGridRow(grp[cj]) + "," + brickGridCol(grp[cj])] = true;
+      expirePress(nowMs);
+
+      // Balls
+      for (var i = balls.length - 1; i >= 0; i--) {
+        var ball = balls[i];
+        if (ball.lockFlash > 0) ball.lockFlash -= dt;
+        if (ball.attached) { ball.x = paddleX; ball.y = PADDLE_Y - BALL_R; continue; }
+
+        ball.trail.push({ x: ball.x, y: ball.y });
+        if (ball.trail.length > 7) ball.trail.shift();
+
+        var spd = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+        var steps = Math.max(1, Math.ceil(spd * dt / BALL_R));
+        var sub = dt / steps;
+        for (var st = 0; st < steps; st++) {
+          ball.x += ball.vx * sub;
+          ball.y += ball.vy * sub;
+
+          if (ball.x - BALL_R <= 0) { ball.x = BALL_R; ball.vx = Math.abs(ball.vx); SFX.wallBounce(); }
+          else if (ball.x + BALL_R >= VW) { ball.x = VW - BALL_R; ball.vx = -Math.abs(ball.vx); SFX.wallBounce(); }
+          if (ball.y - BALL_R <= 0) { ball.y = BALL_R; ball.vy = Math.abs(ball.vy); SFX.wallBounce(); }
+
+          if (ball.vy > 0 &&
+              ball.y + BALL_R >= PADDLE_Y &&
+              ball.y + BALL_R <= PADDLE_Y + PADDLE_H + ball.vy * sub &&
+              ball.x >= paddleX - paddleW / 2 && ball.x <= paddleX + paddleW / 2) {
+            ball.y = PADDLE_Y - BALL_R;
+            var centered = ((ball.x - (paddleX - paddleW / 2)) / paddleW) * 2 - 1;
+            var rad = (-90 + centered * (90 - MIN_BOUNCE_ANGLE * 180 / Math.PI)) * Math.PI / 180;
+            ball.vx = Math.cos(rad) * ball.speed;
+            ball.vy = Math.sin(rad) * ball.speed;
+            var minVx = ball.speed * 0.08;
+            if (Math.abs(ball.vx) < minVx) {
+              ball.vx = (ball.vx >= 0 ? 1 : -1) * minVx;
+              var ps = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+              ball.vx = ball.vx / ps * ball.speed; ball.vy = ball.vy / ps * ball.speed;
+            }
+            SFX.paddleHit();
+            paddleFlashTimer = 0.08;
+            registerContact(ball, nowMs);
+            break;
+          }
+          ballBrickCollision(ball);
+        }
+        if (ball.y > VH + BALL_R) balls.splice(i, 1);
+      }
+
+      // Ball lost
+      if (balls.length === 0 && !gameOver) {
+        streak = 0;
+        if (p.forgiving) {
+          attachBall();                    // wave 1: no life lost
+        } else {
+          lives--;
+          SFX.lifeLost();
+          if (lives <= 0) { triggerGameOver(); return; }
+          paddleW = PADDLE_W; widenTimer = 0;
+          attachBall();
+        }
+      }
+
+      // Power-ups
+      for (var pi = powerups.length - 1; pi >= 0; pi--) {
+        var pu = powerups[pi];
+        pu.y += POWERUP_FALL_SPEED * dt;
+        if (pu.y + POWERUP_H / 2 >= PADDLE_Y && pu.y - POWERUP_H / 2 <= PADDLE_Y + PADDLE_H &&
+            pu.x + POWERUP_W / 2 >= paddleX - paddleW / 2 && pu.x - POWERUP_W / 2 <= paddleX + paddleW / 2) {
+          applyPowerup(pu); powerups.splice(pi, 1); continue;
+        }
+        if (pu.y > VH + POWERUP_H) powerups.splice(pi, 1);
+      }
+
+      updateEffects(dt);
+
+      // Wave clear (stone not required) — wait for the last pop to finish
+      if (countRemaining() === 0 && !popsPending() && waveTransition <= 0) startWaveTransition();
+    }
+
+    /* ══════════════════════════════════════════════════════
+       Render
+       ══════════════════════════════════════════════════════ */
+    function primaryBallColor() {
+      for (var i = 0; i < balls.length; i++) if (balls[i].colorKey) return balls[i].colorKey;
+      return null;
+    }
+
+    function drawBricks() {
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
+      var cornerR = 3 * sm;
+      var target = primaryBallColor();
+      for (var i = 0; i < bricks.length; i++) {
+        var b = bricks[i];
+        var popping = b.popAt >= 0;
+        var dissolving = !b.alive && b.dissolve > 0;
+        if (!b.alive && !popping && !dissolving) continue;
+        var alpha = dissolving ? Math.min(1, b.dissolve / 0.3) : 1;
+        var pal = COLORS[b.colorKey];
+        var rx = b.x * sx, ry = b.y * sy, rw = b.w * sx, rh = b.h * sy;
+
+        ctx.globalAlpha = alpha * 0.08;
+        ctx.fillStyle = pal.base;
+        ctx.beginPath();
+        ctx.roundRect(rx - 3 * sm, ry - 3 * sm, rw + 6 * sm, rh + 6 * sm, cornerR + 2);
+        ctx.fill();
+
+        ctx.globalAlpha = alpha;
+        var fill = pal.base;
+        if (b.hits < b.maxHits) fill = pal.shadow;
+        if (b.flash > 0 || popping) fill = pal.highlight;
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.roundRect(rx, ry, rw, rh, cornerR);
+        ctx.fill();
+
+        ctx.strokeStyle = pal.highlight;
+        ctx.globalAlpha = alpha * 0.3;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1, cornerR);
+        ctx.stroke();
+        ctx.globalAlpha = alpha;
+
+        // Tough: inner frame. Stone: hatch + cracks per damage.
+        if (!b.stone && b.maxHits > 1 && b.hits > 1) {
+          ctx.strokeStyle = "rgba(255,255,255,0.28)";
+          ctx.lineWidth = 1.5 * sm;
+          ctx.beginPath();
+          ctx.roundRect(rx + 3 * sm, ry + 3 * sm, rw - 6 * sm, rh - 6 * sm, Math.max(1, cornerR - 1));
+          ctx.stroke();
+        }
+        if (b.stone) {
+          ctx.strokeStyle = "rgba(0,0,0,0.25)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (var hx = 6; hx < b.w; hx += 8) {
+            ctx.moveTo(rx + hx * sx, ry + 2 * sy);
+            ctx.lineTo(rx + (hx - 4) * sx, ry + rh - 2 * sy);
+          }
+          ctx.stroke();
+          var cracks = b.maxHits - b.hits;
+          ctx.strokeStyle = "rgba(255,255,255,0.35)";
+          ctx.beginPath();
+          if (cracks >= 1) { ctx.moveTo(rx + rw * 0.3, ry); ctx.lineTo(rx + rw * 0.42, ry + rh * 0.6); ctx.lineTo(rx + rw * 0.35, ry + rh); }
+          if (cracks >= 2) { ctx.moveTo(rx + rw * 0.7, ry); ctx.lineTo(rx + rw * 0.6, ry + rh * 0.5); ctx.lineTo(rx + rw * 0.72, ry + rh); }
+          ctx.stroke();
+        } else if (b.hits < b.maxHits) {
+          ctx.strokeStyle = "rgba(255,255,255,0.15)";
+          ctx.beginPath();
+          ctx.moveTo(rx + rw * 0.15, ry + rh * 0.5);
+          ctx.lineTo(rx + rw * 0.85, ry + rh * 0.5);
+          ctx.stroke();
         }
 
-        for (var ck = 0; ck < grp.length; ck++) {
-          var gb = grp[ck];
-          var grx = gb.x * sx;
-          var gry = gb.y * sy;
-          var grw = gb.w * sx;
-          var grh = gb.h * sy;
-          var gr = brickGridRow(gb);
-          var gc = brickGridCol(gb);
-
+        // Target glow: bricks matching the ball's color
+        if (b.alive && target && b.colorKey === target) {
+          var pulse = 0.5 + 0.5 * Math.sin(elapsedTime * 5);
+          ctx.fillStyle = "rgba(255,255,255," + (0.14 + 0.1 * pulse) + ")";
           ctx.beginPath();
-          if (!inGroup[(gr - 1) + "," + gc]) {
-            ctx.moveTo(grx, gry); ctx.lineTo(grx + grw, gry);
-          }
-          if (!inGroup[(gr + 1) + "," + gc]) {
-            ctx.moveTo(grx, gry + grh); ctx.lineTo(grx + grw, gry + grh);
-          }
-          if (!inGroup[gr + "," + (gc - 1)]) {
-            ctx.moveTo(grx, gry); ctx.lineTo(grx, gry + grh);
-          }
-          if (!inGroup[gr + "," + (gc + 1)]) {
-            ctx.moveTo(grx + grw, gry); ctx.lineTo(grx + grw, gry + grh);
-          }
+          ctx.roundRect(rx + 2 * sm, ry + 2 * sm, rw - 4 * sm, rh - 4 * sm, Math.max(1, cornerR - 1));
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255,248,232," + (0.55 + 0.35 * pulse) + ")";
+          ctx.lineWidth = 1.5 * sm;
+          ctx.beginPath();
+          ctx.roundRect(rx - 1, ry - 1, rw + 2, rh + 2, cornerR + 1);
           ctx.stroke();
         }
       }
       ctx.globalAlpha = 1;
     }
 
-    function drawRisingBricks() {
-      var sx = scaleX();
-      var sy = scaleY();
-      for (var i = 0; i < risingBricks.length; i++) {
-        var rb = risingBricks[i];
-        var rx = rb.x * sx;
-        var ry = rb.y * sy;
-        var rw = rb.w * sx;
-        var rh = rb.h * sy;
-        var palette = COLORS[rb.colorKey];
-
-        ctx.fillStyle = palette.base;
-        ctx.fillRect(rx, ry, rw, rh);
-        ctx.fillStyle = palette.highlight;
-        ctx.fillRect(rx, ry, rw, 1 * sy);
-        ctx.fillStyle = palette.shadow;
-        ctx.fillRect(rx, ry + rh - 1 * sy, rw, 1 * sy);
-
-        // Arrow indicator
-        var acx = rx + rw / 2;
-        var acy = ry + rh / 2;
-        var aSize = Math.min(rw, rh) * 0.25;
-        ctx.strokeStyle = palette.highlight;
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(acx - aSize, acy + aSize * 0.5);
-        ctx.lineTo(acx, acy - aSize * 0.5);
-        ctx.lineTo(acx + aSize, acy + aSize * 0.5);
-        ctx.stroke();
+    function drawRowWarning() {
+      if (!nextRow || riseWarn <= 0) return;
+      var sx = scaleX(), sy = scaleY();
+      var jitter = (Math.random() - 0.5) * 2 * sx;
+      var a = 0.35 + 0.35 * Math.abs(Math.sin(elapsedTime * 14));
+      for (var i = 0; i < nextRow.length; i++) {
+        var c = nextRow[i];
+        ctx.globalAlpha = a;
+        ctx.fillStyle = COLORS[c.colorKey].base;
+        ctx.fillRect(colX(c.col) * sx + jitter, (GRID_Y - 8) * sy, BRICK_W * sx, 5 * sy);
       }
+      ctx.globalAlpha = 1;
     }
 
     function drawDangerLine() {
-      var sx = scaleX();
-      var sy = scaleY();
-
-      // Check if bricks are close to danger line for warning pulse
-      var closestDist = DANGER_LINE_Y;
+      var sx = scaleX(), sy = scaleY();
+      var closest = DANGER_LINE_Y;
       for (var i = 0; i < bricks.length; i++) {
         if (!bricks[i].alive) continue;
-        var by = (bricks[i].targetY !== undefined) ? bricks[i].targetY : bricks[i].y;
-        var dist = DANGER_LINE_Y - (by + bricks[i].h);
-        if (dist < closestDist) closestDist = dist;
+        var d = DANGER_LINE_Y - (rowY(bricks[i].row) + BRICK_H);
+        if (d < closest) closest = d;
       }
-
-      var dangerAlpha = 0;
-      if (closestDist < 80) {
-        dangerAlpha = (1 - closestDist / 80) * (0.5 + 0.5 * Math.sin(elapsedTime * 6));
-      }
-
-      // Danger line
-      ctx.fillStyle = "#99415a";
-      ctx.fillRect(0, DANGER_LINE_Y * sy, canvas.width, 1);
-
-      // Warning zone
-      var warnAlpha = 0.06 + dangerAlpha * 0.12;
-      ctx.fillStyle = "rgba(153,65,90," + warnAlpha + ")";
+      var warn = closest < 80 ? (1 - closest / 80) * (0.5 + 0.5 * Math.sin(elapsedTime * 6)) : 0;
+      ctx.fillStyle = "rgba(180,130,110," + (0.35 + warn * 0.4) + ")";
+      ctx.fillRect(0, DANGER_LINE_Y * sy, canvas.width, Math.max(1, sy));
+      ctx.fillStyle = "rgba(180,130,110," + (0.03 + warn * 0.08) + ")";
       ctx.fillRect(0, DANGER_LINE_Y * sy, canvas.width, (PADDLE_Y - DANGER_LINE_Y) * sy);
-
-      // Edge pulse when danger is close
-      if (dangerAlpha > 0.05) {
-        ctx.fillStyle = "rgba(153,65,90," + (dangerAlpha * 0.15) + ")";
-        ctx.fillRect(0, 0, 3 * sx, canvas.height);
-        ctx.fillRect(canvas.width - 3 * sx, 0, 3 * sx, canvas.height);
-      }
     }
 
     function drawPowerups() {
-      var sx = scaleX();
-      var sy = scaleY();
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
       for (var i = 0; i < powerups.length; i++) {
         var pu = powerups[i];
-        var rw = POWERUP_W * sx;
-        var rh = POWERUP_H * sy;
-        var rx = pu.x * sx - rw / 2;
-        var ry = pu.y * sy - rh / 2;
-
+        var rw = POWERUP_W * sx, rh = POWERUP_H * sy;
         ctx.fillStyle = pu.color;
-        ctx.fillRect(rx, ry, rw, rh);
-
+        ctx.fillRect(pu.x * sx - rw / 2, pu.y * sy - rh / 2, rw, rh);
         ctx.fillStyle = "#fff";
-        ctx.font = "bold " + Math.round(10 * Math.min(sx, sy)) + "px sans-serif";
+        ctx.font = "bold " + Math.round(10 * sm) + "px sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(pu.letter, pu.x * sx, pu.y * sy);
@@ -1097,609 +1375,297 @@
     }
 
     function drawPaddle() {
-      var sx = scaleX();
-      var sy = scaleY();
-      var px = (paddleX - paddleW / 2) * sx;
-      var py = PADDLE_Y * sy;
-      var pw = paddleW * sx;
-      var ph = PADDLE_H * sy;
-
-      // Tint paddle based on active power-ups
-      var faceColor = "#85ccff";
-      var edgeColor = "#0f68a2";
-      if (burnerTimer > 0) {
-        faceColor = "#eabc6e";
-        edgeColor = "#865900";
-      } else if (widenTimer > 0) {
-        faceColor = "#a8d8ff";
-        edgeColor = "#279ced";
+      var sx = scaleX(), sy = scaleY();
+      var px = (paddleX - paddleW / 2) * sx, py = PADDLE_Y * sy;
+      var pw = paddleW * sx, ph = PADDLE_H * sy;
+      // Neutral paddle: color is a game mechanic, so the paddle stays colorless
+      var hi = "#d8d2c8", base = "#8e8880";
+      if (widenTimer > 0) { hi = "#e4ded4"; base = "#a8a298"; }
+      if (paddleFlashTimer > 0) { hi = "#f2ece2"; base = "#c8c2b8"; }
+      var grad = ctx.createLinearGradient(px, py, px, py + ph);
+      grad.addColorStop(0, hi);
+      grad.addColorStop(1, base);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.roundRect(px, py, pw, ph, ph / 2);
+      ctx.fill();
+      // Ball-color stripe so the current paint is readable at the paddle too
+      var tc = primaryBallColor();
+      if (tc) {
+        ctx.fillStyle = COLORS[tc].highlight;
+        ctx.fillRect(px + pw * 0.2, py + ph * 0.38, pw * 0.6, Math.max(2, ph * 0.24));
       }
+    }
 
-      ctx.fillStyle = faceColor;
-      ctx.fillRect(px, py, pw, ph);
-      ctx.fillStyle = edgeColor;
-      ctx.fillRect(px, py + ph - 2 * sy, pw, 2 * sy);
+    function ballFill(ball) {
+      if (ball.prism) return COLORS[COLOR_KEYS[Math.floor(elapsedTime * 8) % COLOR_KEYS.length]].highlight;
+      return ball.colorKey ? COLORS[ball.colorKey].highlight : NEUTRAL_BALL;
     }
 
     function drawBalls() {
-      var sx = scaleX();
-      var sy = scaleY();
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
       for (var i = 0; i < balls.length; i++) {
         var ball = balls[i];
-        var bx = ball.x * sx;
-        var by = ball.y * sy;
-        var br = BALL_R * Math.min(sx, sy);
+        var bx = ball.x * sx, by = ball.y * sy, br = BALL_R * sm;
+        var fill = ballFill(ball);
 
-        var ballColor = ball.burner ? "#c68800" : "#f0f0f0";
-
+        if (!ball.attached) {
+          for (var t = 0; t < ball.trail.length; t++) {
+            var tp = ball.trail[t];
+            ctx.globalAlpha = (t + 1) / (ball.trail.length + 1) * 0.3;
+            ctx.fillStyle = fill;
+            ctx.beginPath();
+            ctx.arc(tp.x * sx, tp.y * sy, br * (0.4 + (t / ball.trail.length) * 0.4), 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+          ctx.shadowBlur = (8 + 2 * Math.sin(elapsedTime * 2)) * sm;
+          ctx.shadowColor = fill;
+        }
+        ctx.fillStyle = fill;
         ctx.beginPath();
         ctx.arc(bx, by, br, 0, Math.PI * 2);
-        ctx.fillStyle = ballColor;
         ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = "transparent";
 
-        // Burner trail
-        if (ball.burner && !ball.attached) {
+        if (ball.locked) {
+          ctx.strokeStyle = "rgba(240,232,216," + (0.7 + 0.3 * Math.sin(elapsedTime * 10)) + ")";
+          ctx.lineWidth = 1.5 * sm;
           ctx.beginPath();
-          ctx.arc(bx - ball.vx * 0.008, by - ball.vy * 0.008, br * 0.8, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(198,136,0,0.4)";
-          ctx.fill();
-          ctx.beginPath();
-          ctx.arc(bx - ball.vx * 0.016, by - ball.vy * 0.016, br * 0.5, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(198,136,0,0.2)";
-          ctx.fill();
+          ctx.arc(bx, by, br + 3 * sm + (ball.lockFlash > 0 ? ball.lockFlash * 16 * sm : 0), 0, Math.PI * 2);
+          ctx.stroke();
         }
       }
     }
 
+    function drawRipples() {
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
+      for (var i = 0; i < ripples.length; i++) {
+        var r = ripples[i];
+        var prog = 1 - Math.max(0, r.life) / r.maxLife;
+        ctx.globalAlpha = (1 - prog) * 0.4;
+        ctx.strokeStyle = r.color;
+        ctx.lineWidth = Math.max(1, (1 - prog) * 2);
+        ctx.beginPath();
+        ctx.arc(r.x * sx, r.y * sy, r.radius * sm, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+
     function drawParticles() {
-      var sx = scaleX();
-      var sy = scaleY();
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
       for (var i = 0; i < particles.length; i++) {
         var p = particles[i];
-        var alpha = p.life / p.maxLife;
-        ctx.globalAlpha = alpha;
+        ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
         ctx.fillStyle = p.color;
-        var ps = p.size * Math.min(sx, sy);
-        ctx.fillRect(p.x * sx - ps / 2, p.y * sy - ps / 2, ps, ps);
+        var ps = p.size * sm;
+        ctx.beginPath();
+        ctx.arc(p.x * sx, p.y * sy, ps / 2, 0, Math.PI * 2);
+        ctx.fill();
       }
       ctx.globalAlpha = 1;
     }
 
     function drawScorePopups() {
-      var sx = scaleX();
-      var sy = scaleY();
-      var fontSize = Math.round(11 * Math.min(sx, sy));
-      ctx.font = "bold " + fontSize + "px sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
       for (var i = 0; i < scorePopups.length; i++) {
         var sp = scorePopups[i];
-        var alpha = Math.min(1, sp.timer / (sp.maxTimer * 0.3));
-        var rise = (1 - sp.timer / sp.maxTimer) * 30;
-        ctx.globalAlpha = alpha;
+        ctx.font = (sp.big ? "bold " : "") + Math.round((sp.big ? 16 : 11) * sm) + "px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.globalAlpha = Math.min(1, sp.timer / (sp.maxTimer * 0.3));
         ctx.fillStyle = sp.color;
-        ctx.fillText(sp.text, sp.x * sx, (sp.y - rise) * sy);
+        ctx.fillText(sp.text, sp.x * sx, (sp.y - (1 - sp.timer / sp.maxTimer) * 25) * sy);
       }
       ctx.globalAlpha = 1;
     }
 
     function drawHUD() {
-      var sx = scaleX();
-      var sy = scaleY();
-      var fontSize = Math.round(13 * Math.min(sx, sy));
-
-      // Score
-      ctx.fillStyle = "#d0d4dc";
-      ctx.font = "bold " + fontSize + "px sans-serif";
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.fillText("Score: " + score, 8 * sx, 10 * sy);
-
-      // Chain multiplier
-      if (chainCounter > 1 && chainTimer > 0) {
-        var chainAlpha = Math.min(1, chainTimer / 1);
-        ctx.globalAlpha = chainAlpha;
-        ctx.fillStyle = "#eabc6e";
-        ctx.fillText("\u00d7" + chainMultiplier(chainCounter) + " chain", 8 * sx, 26 * sy);
-        ctx.globalAlpha = 1;
+      ctx.font = Math.round(13 * sm) + "px sans-serif";
+      ctx.fillStyle = "rgba(200,200,196,0.85)";
+      var label = "Score: " + Math.round(displayScore);
+      ctx.fillText(label, 8 * sx, 8 * sy);
+      if (streak > 0) {
+        ctx.fillStyle = "#e8b44c";
+        ctx.fillText("  ×" + streakMult(), 8 * sx + ctx.measureText(label).width, 8 * sy);
       }
 
-      // Lives
-      var dotR = 5 * Math.min(sx, sy);
-      var dotSpacing = 16 * sx;
-      var dotY = 18 * sy;
-      var startDotX = canvas.width - 12 * sx;
+      // Wave label: top center, clear of the incoming-row warning strip
+      ctx.font = Math.round(11 * sm) + "px sans-serif";
+      ctx.fillStyle = "rgba(160,160,154,0.75)";
+      ctx.textAlign = "center";
+      ctx.fillText("Wave " + currentWave + " · " + waveParams(currentWave).name, canvas.width / 2, 10 * sy);
+      ctx.textAlign = "left";
 
-      for (var i = MAX_LIVES - 1; i >= 0; i--) {
-        var dotX = startDotX - (MAX_LIVES - 1 - i) * dotSpacing;
+      // Lives (rightmost empties first)
+      var dotR = 5 * sm, spacing = 16 * sx, dotY = 16 * sy, startX = canvas.width - 12 * sx;
+      for (var i = 0; i < MAX_LIVES; i++) {
         ctx.beginPath();
-        ctx.arc(dotX, dotY, dotR, 0, Math.PI * 2);
-        ctx.fillStyle = i < lives ? "#279ced" : "rgba(39,156,237,0.25)";
+        ctx.arc(startX - i * spacing, dotY, dotR, 0, Math.PI * 2);
+        ctx.fillStyle = (MAX_LIVES - 1 - i) < lives ? "#5e8a3e" : "rgba(94,138,62,0.25)";
         ctx.fill();
       }
 
-      // Active power-up timer bars
-      var barY = 32;
-      var barH = 4;
-      var barW = 48;
-      var barX = canvas.width - 12 * sx - barW * sx;
-      var smallFont = Math.round(9 * Math.min(sx, sy));
-      ctx.font = "bold " + smallFont + "px sans-serif";
-      ctx.textAlign = "right";
-      ctx.textBaseline = "top";
+      // Mute toggle (bounds used by the pointerdown handler)
+      var muteX = startX - MAX_LIVES * spacing - 14 * sx;
+      ctx.font = Math.round(12 * sm) + "px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillStyle = sfxMuted ? "rgba(140,140,136,0.4)" : "rgba(140,140,136,0.7)";
+      ctx.fillText(sfxMuted ? "🔇" : "🔊", muteX, 8 * sy);
+      muteBtnBounds = { x: muteX - 12 * sx, y: 4 * sy, w: 24 * sx, h: 22 * sy };
 
-      var timers = [];
-      if (widenTimer > 0) timers.push({ label: "WIDE", frac: widenTimer / POWERUP_TIMER_DURATION, color: "#279ced" });
-      if (burnerTimer > 0) timers.push({ label: "BURN", frac: burnerTimer / POWERUP_TIMER_DURATION, color: "#c68800" });
-      if (freezeTimer > 0) timers.push({ label: "FREEZE", frac: freezeTimer / 15, color: "#e16788" });
-
-      for (var ti = 0; ti < timers.length; ti++) {
-        var t = timers[ti];
-        var ty = (barY + ti * 12) * sy;
-
-        ctx.fillStyle = "rgba(255,255,255,0.1)";
-        ctx.fillRect(barX, ty, barW * sx, barH * sy);
-
-        ctx.fillStyle = t.color;
-        ctx.fillRect(barX, ty, barW * sx * t.frac, barH * sy);
-
-        ctx.fillStyle = t.color;
-        ctx.fillText(t.label, barX - 4 * sx, ty - 1 * sy);
+      if (widenTimer > 0) {
+        var bw = 48 * sx, bx = canvas.width - 12 * sx - bw, by = 28 * sy;
+        ctx.fillStyle = "rgba(255,255,255,0.06)";
+        ctx.fillRect(bx, by, bw, 4 * sy);
+        ctx.globalAlpha = widenTimer < 2 ? 0.4 + 0.6 * Math.abs(Math.sin(elapsedTime * 10)) : 1;
+        ctx.fillStyle = "#5e8a3e";
+        ctx.fillRect(bx, by, bw * (widenTimer / WIDEN_DURATION), 4 * sy);
+        ctx.globalAlpha = 1;
       }
     }
 
-    /* ── Game loop ── */
-    var prev = 0;
+    function drawCenterText(big, small, alpha) {
+      var sm = scaleMin();
+      ctx.globalAlpha = alpha;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#e0d2a8";
+      ctx.font = "bold " + Math.round(34 * sm) + "px sans-serif";
+      ctx.fillText(big, canvas.width / 2, canvas.height / 2 - 14 * sm);
+      if (small) {
+        ctx.fillStyle = "#c0d0cc";
+        ctx.font = Math.round(14 * sm) + "px sans-serif";
+        ctx.fillText(small, canvas.width / 2, canvas.height / 2 + 20 * sm);
+      }
+      ctx.globalAlpha = 1;
+    }
 
+    function drawWaveTransition() {
+      var prog = 1 - waveTransition / 2.0;
+      ctx.fillStyle = "rgba(0,0,0," + (0.3 * Math.sin(prog * Math.PI)) + ")";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      drawCenterText(waveTransitionText, waveTransitionSub + "   +" + waveBonus, Math.min(1, prog * 3));
+    }
+
+    /* ══════════════════════════════════════════════════════
+       Loop
+       ══════════════════════════════════════════════════════ */
+    var prev = 0;
     function loop(now) {
-      var dt = Math.min((now - prev) / 1000, 0.05);
+      var dt = prev ? Math.min((now - prev) / 1000, 0.05) : 0;
       prev = now;
 
-      /* ── Update ── */
-      if (gameStarted && !gameOver) {
-        elapsedTime += dt;
-
-        // Paddle movement (keyboard)
-        if (!usePointer) {
-          if (keys.ArrowLeft) paddleX -= PADDLE_SPEED * dt;
-          if (keys.ArrowRight) paddleX += PADDLE_SPEED * dt;
-        }
-        paddleX = Math.max(paddleW / 2, Math.min(VW - paddleW / 2, paddleX));
-
-        // Power-up timers
-        if (widenTimer > 0) {
-          widenTimer -= dt;
-          if (widenTimer <= 0) {
-            widenTimer = 0;
-            paddleW = PADDLE_W;
-          }
-        }
-        if (burnerTimer > 0) {
-          burnerTimer -= dt;
-          if (burnerTimer <= 0) {
-            burnerTimer = 0;
-            for (var bi = 0; bi < balls.length; bi++) {
-              balls[bi].burner = false;
-            }
-          }
-        }
-        if (freezeTimer > 0) {
-          freezeTimer -= dt;
-          if (freezeTimer <= 0) freezeTimer = 0;
-        }
-
-        // Chain timeout
-        if (chainTimer > 0) {
-          chainTimer -= dt;
-          if (chainTimer <= 0) {
-            chainTimer = 0;
-            chainCounter = 0;
-          }
-        }
-
-        // Smooth brick slide toward targetY
-        for (var si = 0; si < bricks.length; si++) {
-          var sb = bricks[si];
-          if (!sb.alive || sb.targetY === undefined) continue;
-          if (sb.y < sb.targetY) {
-            var speed = sb.gravityDrop ? BRICK_GRAVITY_SPEED : BRICK_SLIDE_SPEED;
-            sb.y = Math.min(sb.targetY, sb.y + speed * dt);
-            if (sb.y >= sb.targetY) {
-              sb.y = sb.targetY;
-              delete sb.targetY;
-              delete sb.gravityDrop;
-            }
-          }
-        }
-
-        // Flash timers
-        for (var fi = 0; fi < bricks.length; fi++) {
-          if (bricks[fi].flashTimer > 0) {
-            bricks[fi].flashTimer -= dt;
-          }
-        }
-
-        // Rising tide (paused during freeze)
-        if (elapsedTime > riseStartDelay && freezeTimer <= 0) {
-          riseTimer += dt;
-          riseInterval = Math.max(6, 16 - (elapsedTime / 60) * 0.8);
-          if (riseTimer >= riseInterval) {
-            riseTimer = 0;
-            spawnRisingRow();
-          }
-        }
-
-        // Update balls
-        for (var i = balls.length - 1; i >= 0; i--) {
-          var ball = balls[i];
-
-          if (ball.attached) {
-            ball.x = paddleX;
-            ball.y = PADDLE_Y - BALL_R;
-            continue;
-          }
-
-          // Move ball with substep subdivision to prevent tunneling
-          var ballSpeed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
-          var stepDist = BALL_R;
-          var totalDist = ballSpeed * dt;
-          var numSteps = Math.max(1, Math.ceil(totalDist / stepDist));
-          var subDt = dt / numSteps;
-
-          for (var step = 0; step < numSteps; step++) {
-            ball.x += ball.vx * subDt;
-            ball.y += ball.vy * subDt;
-
-            // Wall bounces
-            if (ball.x - BALL_R <= 0) {
-              ball.x = BALL_R;
-              ball.vx = Math.abs(ball.vx);
-            } else if (ball.x + BALL_R >= VW) {
-              ball.x = VW - BALL_R;
-              ball.vx = -Math.abs(ball.vx);
-            }
-
-            if (ball.y - BALL_R <= 0) {
-              ball.y = BALL_R;
-              ball.vy = Math.abs(ball.vy);
-            }
-
-            // Paddle collision
-            if (ball.vy > 0 &&
-                ball.y + BALL_R >= PADDLE_Y &&
-                ball.y + BALL_R <= PADDLE_Y + PADDLE_H + ball.vy * subDt &&
-                ball.x >= paddleX - paddleW / 2 &&
-                ball.x <= paddleX + paddleW / 2) {
-
-              ball.y = PADDLE_Y - BALL_R;
-
-              var hitPos = (ball.x - (paddleX - paddleW / 2)) / paddleW;
-              var centered = hitPos * 2 - 1;
-              var angle = -90 + centered * (90 - MIN_BOUNCE_ANGLE * 180 / Math.PI);
-              var rad = angle * Math.PI / 180;
-
-              ball.vx = Math.cos(rad) * ball.speed;
-              ball.vy = Math.sin(rad) * ball.speed;
-
-              // Prevent perfectly vertical bounce
-              var minVx = ball.speed * 0.08;
-              if (Math.abs(ball.vx) < minVx) {
-                ball.vx = (ball.vx >= 0 ? 1 : -1) * minVx;
-                if (ball.vx === 0) ball.vx = (Math.random() < 0.5 ? -1 : 1) * minVx;
-                var pSpd = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
-                ball.vx = (ball.vx / pSpd) * ball.speed;
-                ball.vy = (ball.vy / pSpd) * ball.speed;
-              }
-              break;
-            }
-
-            // Brick collisions
-            ballBrickCollision(ball);
-          }
-
-          // Ball out bottom
-          if (ball.y > VH + BALL_R) {
-            balls.splice(i, 1);
-          }
-        }
-
-        // Life lost
-        if (balls.length === 0 && !gameOver) {
-          lives--;
-          triggerShake(6, 0.25);
-          if (lives <= 0) {
-            triggerGameOver();
-          } else {
-            paddleW = PADDLE_W;
-            widenTimer = 0;
-            attachBall();
-            // Partial speed reset on life loss for fair recovery
-            for (var bl = 0; bl < balls.length; bl++) {
-              balls[bl].speed = BALL_INIT_SPEED;
-            }
-          }
-        }
-
-        // Update power-ups (fall + catch)
-        for (var pi = powerups.length - 1; pi >= 0; pi--) {
-          var pu = powerups[pi];
-          pu.y += POWERUP_FALL_SPEED * dt;
-
-          if (pu.y + POWERUP_H / 2 >= PADDLE_Y &&
-              pu.y - POWERUP_H / 2 <= PADDLE_Y + PADDLE_H &&
-              pu.x + POWERUP_W / 2 >= paddleX - paddleW / 2 &&
-              pu.x - POWERUP_W / 2 <= paddleX + paddleW / 2) {
-            applyPowerup(pu);
-            powerups.splice(pi, 1);
-            continue;
-          }
-
-          if (pu.y > VH + POWERUP_H) {
-            powerups.splice(pi, 1);
-          }
-        }
-
-        // Spawn rising bricks (paused during freeze)
-        if (elapsedTime > riseStartDelay && freezeTimer <= 0) {
-          risingBrickTimer -= dt;
-          if (risingBrickTimer <= 0) {
-            risingBrickTimer = RISING_BRICK_INTERVAL_MIN + Math.random() * (RISING_BRICK_INTERVAL_MAX - RISING_BRICK_INTERVAL_MIN);
-            var rbCol = Math.floor(Math.random() * COLS);
-            var rbX = GRID_X + rbCol * (BRICK_W + BRICK_GAP_X);
-            risingBricks.push({
-              x: rbX, y: VH + BRICK_H,
-              w: BRICK_W, h: BRICK_H,
-              colorKey: COLOR_KEYS[Math.floor(Math.random() * COLOR_KEYS.length)],
-              col: rbCol
-            });
-          }
-        }
-
-        // Update rising bricks (paused during freeze)
-        for (var ri = risingBricks.length - 1; ri >= 0; ri--) {
-          var rb = risingBricks[ri];
-          if (rb.vy === undefined) rb.vy = -RISING_BRICK_SPEED;
-          if (rb.vx === undefined) rb.vx = 0;
-
-          if (freezeTimer <= 0) {
-            rb.y += rb.vy * dt;
-            rb.x += rb.vx * dt;
-          }
-
-          // Horizontal bounds (account for brick width)
-          if (rb.x < GRID_X) { rb.x = GRID_X; rb.vx = Math.abs(rb.vx) * 0.5; }
-          var maxRbX = GRID_X + (COLS - 1) * (BRICK_W + BRICK_GAP_X);
-          if (rb.x + rb.w > maxRbX + BRICK_W) { rb.x = maxRbX; rb.vx = -Math.abs(rb.vx) * 0.5; }
-
-          // Ball collision — deflect
-          var rbDeflected = false;
-          for (var rbi = 0; rbi < balls.length; rbi++) {
-            var rball = balls[rbi];
-            if (rball.attached) continue;
-            var rcx = Math.max(rb.x, Math.min(rball.x, rb.x + rb.w));
-            var rcy = Math.max(rb.y, Math.min(rball.y, rb.y + rb.h));
-            var rdx = rball.x - rcx;
-            var rdy = rball.y - rcy;
-            if (rdx * rdx + rdy * rdy <= BALL_R * BALL_R) {
-              if (!rball.burner) rball.vy = -rball.vy;
-              rb.vy = -RISING_BRICK_SPEED * 1.5;
-              rb.vx = (rb.x + rb.w / 2 - rball.x) * 3;
-              var rbMaxSpd = RISING_BRICK_SPEED * 1.8;
-              var rbSpd = Math.sqrt(rb.vx * rb.vx + rb.vy * rb.vy);
-              if (rbSpd > rbMaxSpd) {
-                rb.vx = (rb.vx / rbSpd) * rbMaxSpd;
-                rb.vy = (rb.vy / rbSpd) * rbMaxSpd;
-              }
-              rb.deflected = true;
-              rbDeflected = true;
-              break;
-            }
-          }
-
-          // Paddle collision — deflect with aim
-          if (!rbDeflected && !rb.deflected &&
-              rb.y + rb.h >= PADDLE_Y &&
-              rb.y <= PADDLE_Y + PADDLE_H &&
-              rb.x + rb.w >= paddleX - paddleW / 2 &&
-              rb.x <= paddleX + paddleW / 2) {
-            var rbHitPos = (rb.x + rb.w / 2 - paddleX) / (paddleW / 2);
-            rb.vy = -RISING_BRICK_SPEED * 1.8;
-            rb.vx = rbHitPos * 200;
-            var rbPMaxSpd = RISING_BRICK_SPEED * 2;
-            var rbPSpd = Math.sqrt(rb.vx * rb.vx + rb.vy * rb.vy);
-            if (rbPSpd > rbPMaxSpd) {
-              rb.vx = (rb.vx / rbPSpd) * rbPMaxSpd;
-              rb.vy = (rb.vy / rbPSpd) * rbPMaxSpd;
-            }
-            rb.deflected = true;
-          }
-
-          // Settle deflected bricks into grid
-          if (rb.vy < 0 && rb.deflected) {
-            var rbCenterX = rb.x + rb.w / 2;
-            var nearestCol = Math.round((rbCenterX - GRID_X - BRICK_W / 2) / (BRICK_W + BRICK_GAP_X));
-            nearestCol = Math.max(0, Math.min(COLS - 1, nearestCol));
-
-            var lowestOccupied = -1;
-            for (var li = 0; li < bricks.length; li++) {
-              if (!bricks[li].alive) continue;
-              if (brickGridCol(bricks[li]) !== nearestCol) continue;
-              var bRow = brickGridRow(bricks[li]);
-              if (bRow > lowestOccupied) lowestOccupied = bRow;
-            }
-
-            var settleRow = (lowestOccupied >= 0) ? lowestOccupied + 1 : 0;
-            var settleY = GRID_Y + settleRow * (BRICK_H + BRICK_GAP_Y);
-
-            if (rb.y <= settleY && settleY < PADDLE_Y - PADDLE_H - BRICK_H) {
-              var snapX = GRID_X + nearestCol * (BRICK_W + BRICK_GAP_X);
-              bricks.push({
-                x: snapX, y: settleY, w: BRICK_W, h: BRICK_H,
-                type: "normal", hits: 1, maxHits: 1, points: 10,
-                colorKey: rb.colorKey, alive: true, flashTimer: 0
-              });
-              risingBricks.splice(ri, 1);
-
-              // Placed brick may trigger cascade chains
-              cascadeCheck([bricks.length - 1]);
-              continue;
-            }
-          }
-
-          // Non-deflected bricks settle normally
-          if (!rb.deflected) {
-            var nCenterX = rb.x + rb.w / 2;
-            var nCol = Math.round((nCenterX - GRID_X - BRICK_W / 2) / (BRICK_W + BRICK_GAP_X));
-            nCol = Math.max(0, Math.min(COLS - 1, nCol));
-            rb.col = nCol;
-
-            var bottomBrickY = -1;
-            for (var nli = 0; nli < bricks.length; nli++) {
-              if (!bricks[nli].alive) continue;
-              if (brickGridCol(bricks[nli]) !== nCol) continue;
-              if (bricks[nli].y > bottomBrickY) bottomBrickY = bricks[nli].y;
-            }
-
-            var nSettleY = -1;
-            if (bottomBrickY >= 0) {
-              var nTarget = bottomBrickY + BRICK_H + BRICK_GAP_Y;
-              if (rb.y <= nTarget) nSettleY = nTarget;
-            } else if (rb.y <= GRID_Y) {
-              nSettleY = GRID_Y;
-            }
-
-            if (nSettleY >= 0 && nSettleY < PADDLE_Y - PADDLE_H - BRICK_H) {
-              var nSnapX = GRID_X + nCol * (BRICK_W + BRICK_GAP_X);
-              bricks.push({
-                x: nSnapX, y: nSettleY, w: BRICK_W, h: BRICK_H,
-                type: "normal", hits: 1, maxHits: 1, points: 10,
-                colorKey: rb.colorKey, alive: true, flashTimer: 0
-              });
-              risingBricks.splice(ri, 1);
-
-              // Placed brick may trigger cascade chains
-              cascadeCheck([bricks.length - 1]);
-              continue;
-            }
-          }
-
-          // Off screen — remove
-          if (rb.y + rb.h < -50 || rb.y > VH + 50) {
-            risingBricks.splice(ri, 1);
-          }
-        }
-
-        // Update particles
-        for (var pi2 = particles.length - 1; pi2 >= 0; pi2--) {
-          var part = particles[pi2];
-          part.x += part.vx * dt;
-          part.y += part.vy * dt;
-          part.vy += 300 * dt; // gravity
-          part.life -= dt;
-          if (part.life <= 0) {
-            particles.splice(pi2, 1);
-          }
-        }
-
-        // Update score popups
-        for (var spi = scorePopups.length - 1; spi >= 0; spi--) {
-          scorePopups[spi].timer -= dt;
-          if (scorePopups[spi].timer <= 0) {
-            scorePopups.splice(spi, 1);
-          }
-        }
-
-        // Update screen shake
-        if (screenShake > 0) {
-          screenShake -= dt;
-          if (screenShake <= 0) {
-            screenShake = 0;
-            shakeIntensity = 0;
-          }
-        }
+      if (gameStarted && !gameOver && !paused) {
+        if (hitstop > 0) hitstop -= dt;    // freeze-frame on big pops
+        else update(dt, now);
+      }
+      if (gameOver && deathTimer > 0) {
+        deathTimer -= dt;
+        updateEffects(dt);
+        if (deathTimer <= 0) showGameOverDialog();
+      }
+      for (var a = 0; a < ambientMotes.length; a++) {
+        var am = ambientMotes[a];
+        am.y += am.vy * dt;
+        if (am.y < -10) { am.y = VH + 10; am.x = Math.random() * VW; }
       }
 
-      /* ── Render ── */
-      ctx.fillStyle = "#08090e";
+      /* Render */
+      var bg = ctx.createRadialGradient(canvas.width / 2, canvas.height / 2, 0,
+        canvas.width / 2, canvas.height / 2, Math.max(canvas.width, canvas.height) * 0.7);
+      bg.addColorStop(0, "#221e28");
+      bg.addColorStop(1, "#100c14");
+      ctx.fillStyle = bg;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      if (gameStarted) {
-        // Apply screen shake
-        var shakeOffX = 0;
-        var shakeOffY = 0;
-        if (screenShake > 0) {
-          var shakePow = shakeIntensity * (screenShake / 0.3);
-          shakeOffX = (Math.random() - 0.5) * shakePow * 2;
-          shakeOffY = (Math.random() - 0.5) * shakePow * 2;
-          ctx.save();
-          ctx.translate(shakeOffX, shakeOffY);
-        }
+      var sx = scaleX(), sy = scaleY(), sm = scaleMin();
+      for (var m = 0; m < ambientMotes.length; m++) {
+        var mo = ambientMotes[m];
+        ctx.beginPath();
+        ctx.arc((mo.x + Math.sin(elapsedTime * mo.wobbleSpeed + mo.wobblePhase) * mo.wobbleAmp) * sx, mo.y * sy, mo.size * sm, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(200,195,185," + mo.opacity + ")";
+        ctx.fill();
+      }
 
+      if (gameStarted) {
+        ctx.save();
+        if (screenShake > 0 && !paused) {
+          ctx.translate((Math.random() - 0.5) * 2 * shakeIntensity * sm, (Math.random() - 0.5) * 2 * shakeIntensity * sm);
+        }
         drawDangerLine();
+        drawRowWarning();
         drawBricks();
-        drawRisingBricks();
         drawPowerups();
         drawPaddle();
         drawBalls();
+        drawRipples();
         drawParticles();
         drawScorePopups();
+        ctx.restore();
         drawHUD();
-
-        if (screenShake > 0) {
-          ctx.restore();
+        if (waveTransition > 0) drawWaveTransition();
+        if (paused) {
+          ctx.fillStyle = "rgba(0,0,0,0.6)";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          drawCenterText("PAUSED", "Press ESC or click to resume", 1);
         }
       }
-
       requestAnimationFrame(loop);
     }
 
-    /* ── Build rules dialog ── */
+    /* ── Rules dialog ── */
     function buildRulesDialog() {
       var isDesktop = window.matchMedia("(hover:hover) and (pointer:fine)").matches;
-
+      var hs = loadHighScores();
       var html = "";
       if (isDesktop) {
-        html += "<div><strong>Mouse:</strong> Move paddle</div>";
+        html += "<div><strong>Mouse / ← →:</strong> Move paddle</div>";
         html += "<div><strong>Click / Space:</strong> Launch ball</div>";
+        html += "<div><strong>Escape:</strong> Pause</div>";
       } else {
         html += "<div><strong>Drag:</strong> Move paddle</div>";
         html += "<div><strong>Tap:</strong> Launch ball</div>";
       }
-
-      html += '<div style="margin-top:10px;font-size:12px;"><strong>How to play</strong></div>';
-      html += '<div style="font-size:12px;">Break bricks with the ball. When a brick is destroyed, bricks above it fall. If falling bricks form groups of <strong>3+ same-color</strong>, they <strong>cascade-clear</strong> for big points! Chain multiple cascades for huge multipliers.</div>';
-      html += '<div style="font-size:12px;margin-top:4px;">New rows push down from above. Don\u2019t let them reach the red line! Loose bricks rise from below \u2014 <strong>deflect them into matching colors</strong> to trigger chains.</div>';
-
+      html += '<div style="margin-top:10px;font-size:12px;"><strong>Paint &amp; Pop</strong></div>';
+      html += '<div style="font-size:12px;">Your ball takes the color of the brick it breaks. Hit a brick of the <strong>same color</strong> to pop its whole group.</div>';
+      html += '<div style="font-size:12px;margin-top:4px;"><strong>Perfect:</strong> ' + (isDesktop ? "click" : "tap") + ' just as the ball meets the paddle to lock its color for one hit.</div>';
       html += '<div style="margin-top:8px;font-size:12px;"><strong>Power-ups</strong></div>';
       html += '<div class="powerup-legend">';
-      html += '<div class="powerup-legend-item"><span class="powerup-swatch" style="background:#279ced">W</span> Widen</div>';
-      html += '<div class="powerup-legend-item"><span class="powerup-swatch" style="background:#7bb33a">M</span> Multiball</div>';
-      html += '<div class="powerup-legend-item"><span class="powerup-swatch" style="background:#c68800">B</span> Burner</div>';
-      html += '<div class="powerup-legend-item"><span class="powerup-swatch" style="background:#e16788">F</span> Freeze</div>';
+      for (var i = 0; i < POWERUP_TYPES.length; i++) {
+        var pt = POWERUP_TYPES[i];
+        var nm = pt.type === "widen" ? "Widen" : pt.type === "multiball" ? "Multiball" : "Prism (pops any color)";
+        html += '<div class="powerup-legend-item"><span class="powerup-swatch" style="background:' + pt.color + '">' + pt.letter + '</span> ' + nm + '</div>';
+      }
       html += '</div>';
-
-      html += '<div class="button-row" style="margin-top:12px">';
-      html += '<button class="btn" id="startBtn">Play</button>';
-      html += '</div>';
-
+      if (hs.score > 0) {
+        html += '<div class="high-score-display">High Score: ' + hs.score;
+        if (hs.wave > 0) html += ' · Wave ' + hs.wave;
+        if (hs.pop > 1) html += ' · Biggest pop: ' + hs.pop;
+        html += '</div>';
+      }
+      html += '<div class="button-row" style="margin-top:12px"><button class="btn" id="startBtn">Play</button></div>';
       rulesBody.innerHTML = html;
-
       document.getElementById("startBtn").addEventListener("click", function () {
+        ensureAudio();
         rulesOverlay.classList.add("hidden");
         gameStarted = true;
       });
     }
 
-    /* ── UI buttons ── */
     document.getElementById("playAgainBtn").addEventListener("click", function () {
+      ensureAudio();
       resetGame();
     });
 
     /* ── Initialize ── */
     buildRulesDialog();
-    generateBricks();
-    attachBall();
+    startWave(1);
     requestAnimationFrame(loop);
   </script>
 </body>

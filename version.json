@@ -1,10 +1,10 @@
 {
-  "version": "3.4.6",
+  "version": "3.4.7",
   "diskUsage": {
     "fileCount": 59,
     "types": {
       "css": { "size": 117956, "count": 2 },
-      "html": { "size": 392444, "count": 10 },
+      "html": { "size": 358769, "count": 10 },
       "js": { "size": 1251587, "count": 45 },
       "json": { "size": 45, "count": 1 },
       "svg": { "size": 644, "count": 1 }
